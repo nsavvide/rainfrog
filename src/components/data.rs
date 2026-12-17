@@ -917,7 +917,7 @@ mod tests {
   #[test]
   fn yank_all_includes_query_history_and_aligns_unicode_columns() {
     let mut state = app_state_with_focus(Focus::Data);
-    state.history.push(crate::app::HistoryEntry {
+    state.history.push(crate::history::HistoryEntry {
       query_lines: vec!["select *".into(), "from t".into()],
       timestamp: chrono::Local::now(),
     });
