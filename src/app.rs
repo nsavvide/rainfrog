@@ -266,6 +266,7 @@ impl App {
     let captured = match self.state.focus {
       Focus::Menu => self.components.menu.captures_key(key),
       Focus::Favorites => self.components.favorites.captures_key(key),
+      Focus::Data => self.components.data.captures_key(key),
       _ => false,
     };
     if captured {

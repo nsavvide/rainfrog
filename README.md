@@ -577,7 +577,9 @@ with `persist_query_history = true`, pressing `D` also clears saved history.
 | `Enter`                   | change selection mode inwards  |
 | `Backspace`               | change selection mode outwards |
 | `y`                       | copy selection                 |
-| `Esc`                     | stop selecting                 |
+| `/`                       | search cells (case-insensitive), highlighting every match |
+| `n`, `N`                  | jump to next/previous match    |
+| `Esc`                     | stop selecting and clear search |
 
 <!-- TOC --><a name="exports"></a>
 ## exports

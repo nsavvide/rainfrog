@@ -177,6 +177,12 @@ impl<'a> ScrollTable<'a> {
     self
   }
 
+  pub fn select_cell(&mut self, col: usize, row: usize) -> &mut Self {
+    self.x_offset = self.column_offsets.get(col).copied().unwrap_or(0);
+    self.y_offset = std::cmp::min(row, self.max_y_offset);
+    self
+  }
+
   pub fn get_cell_offsets(&self) -> (usize, usize) {
     let col_index = self.current_column_index().unwrap_or(0);
     (col_index, self.y_offset)

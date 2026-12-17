@@ -68,6 +68,10 @@ pub struct Data<'a> {
   explain_height: u16,
   explain_max_x_offset: u16,
   explain_max_y_offset: u16,
+  search_draft: Option<String>,
+  search: Option<String>,
+  search_matches: Vec<(usize, usize)>,
+  search_index: Option<usize>,
 }
 
 fn error_text(error: &eyre::Report) -> String {
@@ -86,6 +90,148 @@ impl Data<'_> {
       explain_height: 0,
       explain_max_x_offset: 0,
       explain_max_y_offset: 0,
+      search_draft: None,
+      search: None,
+      search_matches: Vec::new(),
+      search_index: None,
+    }
+  }
+
+  fn is_search_input(input: &Input) -> bool {
+    match input.key {
+      Key::Enter | Key::Esc => true,
+      Key::Char(_) | Key::Backspace => !input.ctrl && !input.alt,
+      _ => false,
+    }
+  }
+
+  fn cell_matches(value: &str, search: Option<&str>) -> bool {
+    search.is_some_and(|search| value.to_lowercase().contains(search))
+  }
+
+  fn rebuild_table(&mut self, rows: &Rows) {
+    let search = self.search.as_deref();
+    let row_spacing_enabled = self.config.settings.data_row_spacer.unwrap_or(false);
+    let row_bottom_margin: u16 = if row_spacing_enabled { 1 } else { 0 };
+    let header_height: u16 = 2;
+    let data_row_offset = header_height.saturating_add(row_bottom_margin);
+    let column_widths = self.column_widths(rows);
+    let header_row = Row::new(
+      rows
+        .headers
+        .iter()
+        .enumerate()
+        .map(|(index, h)| {
+          let col_width = column_widths.get(index).copied().unwrap_or(MAX_COLUMN_WIDTH) as usize;
+          let header_name = Self::clamp_render_text(&h.name, col_width);
+          let header_type = Self::clamp_render_text(&h.type_name, col_width);
+          Cell::from(format!("{header_name}\n{header_type}"))
+        })
+        .collect::<Vec<Cell>>(),
+    )
+    .height(header_height)
+    .bottom_margin(row_bottom_margin);
+    let value_rows = rows.rows.iter().map(|r| {
+      Row::new(
+        r.iter()
+          .enumerate()
+          .map(|(index, value)| {
+            let col_width = column_widths.get(index).copied().unwrap_or(MAX_COLUMN_WIDTH) as usize;
+            let cell = Cell::from(Self::clamp_render_text(value, col_width));
+            if Self::cell_matches(value, search) {
+              cell.style(Style::default().fg(Color::Black).bg(Color::Yellow))
+            } else {
+              cell
+            }
+          })
+          .collect::<Vec<Cell>>(),
+      )
+      .bottom_margin(row_bottom_margin)
+    });
+    let buf_table = Table::new(value_rows, column_widths.clone())
+      .header(header_row)
+      .style(Style::default())
+      .column_spacing(COLUMN_SPACING)
+      .row_highlight_style(Style::default().fg(Color::LightBlue).reversed().bold());
+    self.scrollable.set_table(buf_table, column_widths, rows.rows.len(), data_row_offset);
+  }
+
+  fn commit_search(&mut self) {
+    let draft = self.search_draft.take().unwrap_or_default().to_lowercase();
+    if !matches!(self.data_state, DataState::HasResults(_)) {
+      return;
+    }
+    let DataState::HasResults(rows) = std::mem::take(&mut self.data_state) else {
+      unreachable!();
+    };
+    self.search = (!draft.is_empty()).then_some(draft);
+    self.search_matches = rows
+      .rows
+      .iter()
+      .enumerate()
+      .flat_map(|(row, values)| {
+        let search = self.search.as_deref();
+        values
+          .iter()
+          .enumerate()
+          .filter(move |(_, value)| Self::cell_matches(value, search))
+          .map(move |(col, _)| (row, col))
+      })
+      .collect();
+    self.search_index = None;
+    self.rebuild_table(&rows);
+    self.data_state = DataState::HasResults(rows);
+    self.jump_to_match(false);
+  }
+
+  fn clear_search(&mut self) {
+    if self.search.take().is_none() {
+      return;
+    }
+    self.search_matches.clear();
+    self.search_index = None;
+    if let DataState::HasResults(rows) = std::mem::take(&mut self.data_state) {
+      self.rebuild_table(&rows);
+      self.data_state = DataState::HasResults(rows);
+    }
+  }
+
+  fn jump_to_match(&mut self, backward: bool) {
+    if self.search_matches.is_empty() {
+      return;
+    }
+    let (col, row) = self.scrollable.get_cell_offsets();
+    let cursor = (row, col);
+    let index = match self.search_index {
+      // the cursor is still on the current match: step from it
+      Some(i) if self.search_matches[i] == cursor => {
+        let n = self.search_matches.len();
+        if backward { (i + n - 1) % n } else { (i + 1) % n }
+      },
+      _ if backward => self
+        .search_matches
+        .iter()
+        .rposition(|m| *m < cursor)
+        .unwrap_or(self.search_matches.len() - 1),
+      _ => self.search_matches.iter().position(|m| *m >= cursor).unwrap_or(0),
+    };
+    let (row, col) = self.search_matches[index];
+    self.search_index = Some(index);
+    self.scrollable.select_cell(col, row);
+    self.scrollable.transition_selection_mode(Some(SelectionMode::Cell));
+  }
+
+  fn search_title(&self) -> String {
+    if let Some(draft) = &self.search_draft {
+      return format!(" / {draft}█ ");
+    }
+    let Some(search) = &self.search else {
+      return String::new();
+    };
+    match (self.search_index, self.search_matches.len()) {
+      (_, 0) => format!(" [/{search}: no matches] "),
+      (Some(i), n) => format!(" [/{search}: match {} of {n}, n/N] ", i + 1),
+      (None, n) => format!(" [/{search}: {n} matches, n/N] "),
     }
   }
 
@@ -277,6 +423,10 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
     self.explain_max_y_offset = 0;
     self.explain_scroll = None;
     self.scrollable = ScrollTable::default();
+    self.search_draft = None;
+    self.search = None;
+    self.search_matches.clear();
+    self.search_index = None;
     match data {
       Some(Ok(rows)) => {
         if rows.rows.is_empty() && rows.rows_affected.is_some_and(|n| n > 0) {
@@ -296,46 +446,7 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
           self.data_state =
             DataState::Explain(Text::from_iter(rows.rows.iter().map(|r| r.join(" "))));
         } else {
-          let row_spacing_enabled = self.config.settings.data_row_spacer.unwrap_or(false);
-          let row_bottom_margin: u16 = if row_spacing_enabled { 1 } else { 0 };
-          let header_height: u16 = 2;
-          let data_row_offset = header_height.saturating_add(row_bottom_margin);
-          let column_widths = self.column_widths(&rows);
-          let header_row = Row::new(
-            rows
-              .headers
-              .iter()
-              .enumerate()
-              .map(|(index, h)| {
-                let col_width =
-                  column_widths.get(index).copied().unwrap_or(MAX_COLUMN_WIDTH) as usize;
-                let header_name = Self::clamp_render_text(&h.name, col_width);
-                let header_type = Self::clamp_render_text(&h.type_name, col_width);
-                Cell::from(format!("{header_name}\n{header_type}"))
-              })
-              .collect::<Vec<Cell>>(),
-          )
-          .height(header_height)
-          .bottom_margin(row_bottom_margin);
-          let value_rows = rows.rows.iter().map(|r| {
-            Row::new(
-              r.iter()
-                .enumerate()
-                .map(|(index, value)| {
-                  let col_width =
-                    column_widths.get(index).copied().unwrap_or(MAX_COLUMN_WIDTH) as usize;
-                  Self::clamp_render_text(value, col_width)
-                })
-                .collect::<Vec<String>>(),
-            )
-            .bottom_margin(row_bottom_margin)
-          });
-          let buf_table = Table::new(value_rows, column_widths.clone())
-            .header(header_row)
-            .style(Style::default())
-            .column_spacing(COLUMN_SPACING)
-            .row_highlight_style(Style::default().fg(Color::LightBlue).reversed().bold());
-          self.scrollable.set_table(buf_table, column_widths, rows.rows.len(), data_row_offset);
+          self.rebuild_table(&rows);
           self.data_state = DataState::HasResults(rows);
         }
       },
@@ -394,12 +505,36 @@ impl Component for Data<'_> {
     Ok(None)
   }
 
+  fn captures_key(&self, key: KeyEvent) -> bool {
+    self.search_draft.is_some() && Self::is_search_input(&Input::from(key))
+  }
+
   fn handle_key_events(&mut self, key: KeyEvent, app_state: &AppState) -> Result<Option<Action>> {
     if app_state.focus != Focus::Data {
       return Ok(None);
     }
     let input = Input::from(key);
+    if let Some(draft) = &mut self.search_draft {
+      match input.key {
+        _ if !Self::is_search_input(&input) => {},
+        Key::Char(c) => draft.push(c),
+        Key::Backspace => {
+          draft.pop();
+        },
+        Key::Esc => self.search_draft = None,
+        Key::Enter => self.commit_search(),
+        _ => {},
+      }
+      return Ok(None);
+    }
     match input {
+      Input { key: Key::Char('/'), ctrl: false, alt: false, .. }
+        if matches!(self.data_state, DataState::HasResults(_)) =>
+      {
+        self.search_draft = Some(String::new());
+      },
+      Input { key: Key::Char('n'), ctrl: false, alt: false, .. } => self.jump_to_match(false),
+      Input { key: Key::Char('N'), ctrl: false, alt: false, .. } => self.jump_to_match(true),
       Input { key: Key::Char('F'), .. } => {
         self.command_tx.clone().unwrap().send(Action::ToggleDataFullscreen)?;
       },
@@ -521,6 +656,7 @@ impl Component for Data<'_> {
       },
       Input { key: Key::Esc, .. } => {
         self.scrollable.transition_selection_mode(None);
+        self.clear_search();
       },
       _ => {},
     };
@@ -528,6 +664,9 @@ impl Component for Data<'_> {
   }
 
   fn update(&mut self, action: Action, app_state: &AppState) -> Result<Option<Action>> {
+    if app_state.focus != Focus::Data {
+      self.search_draft = None;
+    }
     if let Action::Query(query, confirmed, bypass) = action {
       self.scrollable.reset_scroll();
     } else if let Action::ExportData(format) = action {
@@ -604,7 +743,7 @@ impl Component for Data<'_> {
         },
         _ => format!(" 󰆼 results{focus_hint} ({} rows)", rows.len()),
       };
-      block = block.title(title_string);
+      block = block.title(title_string + &self.search_title());
     } else {
       let title_string = match self.scrollable.get_selection_mode() {
         Some(SelectionMode::Copied) => format!(" 󰆼 results{focus_hint} - copied! "),
@@ -835,6 +974,66 @@ mod tests {
   use super::*;
   use crate::components::app_state_with_focus;
   use crate::database::Header;
+
+  #[test]
+  fn search_highlights_and_cycles_through_matching_cells() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut data = Data::new();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    data.register_action_handler(tx).unwrap();
+    data.set_data_state(
+      Some(Ok(Rows {
+        headers: vec![
+          Header { name: "name".into(), type_name: "text".into() },
+          Header { name: "fruit".into(), type_name: "text".into() },
+        ],
+        rows: vec![
+          vec!["a".into(), "Apple".into()],
+          vec!["b".into(), "pear".into()],
+          vec!["pineapple".into(), "kiwi".into()],
+        ],
+        rows_affected: None,
+      })),
+      None,
+    );
+    let state = app_state_with_focus(Focus::Data);
+    let press = |data: &mut Data, c: KeyCode| {
+      data.handle_key_events(KeyEvent::new(c, KeyModifiers::NONE), &state).unwrap();
+    };
+
+    press(&mut data, KeyCode::Char('/'));
+    assert!(data.captures_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    for c in "APP".chars() {
+      press(&mut data, KeyCode::Char(c));
+    }
+    press(&mut data, KeyCode::Enter);
+    assert_eq!(data.scrollable.get_cell_offsets(), (1, 0));
+    assert_eq!(data.search_title(), " [/app: match 1 of 2, n/N] ");
+
+    press(&mut data, KeyCode::Char('n'));
+    assert_eq!(data.scrollable.get_cell_offsets(), (0, 2));
+    press(&mut data, KeyCode::Char('n'));
+    assert_eq!(data.scrollable.get_cell_offsets(), (1, 0));
+    press(&mut data, KeyCode::Char('N'));
+    assert_eq!(data.scrollable.get_cell_offsets(), (0, 2));
+
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+    terminal.draw(|frame| data.draw(frame, frame.area(), &state).unwrap()).unwrap();
+    let highlighted = terminal
+      .backend()
+      .buffer()
+      .content
+      .iter()
+      .filter(|cell| cell.bg == Color::Yellow)
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(highlighted.contains("pineapple"));
+    assert!(!highlighted.contains("kiwi"));
+
+    press(&mut data, KeyCode::Esc);
+    assert_eq!(data.search_title(), "");
+  }
 
   #[test]
   fn query_errors_are_rendered_and_copied_with_the_underlying_cause() {
