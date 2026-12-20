@@ -6,6 +6,7 @@ use std::{
   sync::Arc,
 };
 
+use crate::action::ObjectDetail;
 use async_trait::async_trait;
 use color_eyre::eyre::{self, Result};
 use futures::stream::StreamExt;
@@ -56,12 +57,13 @@ const MENU_QUERY: &str =
             when c.relkind in ('r', 'p', 'f') then 'table'
             when c.relkind = 'v' then 'view'
             when c.relkind = 'm' then 'materialized_view'
+            when c.relkind = 'S' then 'sequence'
           end as object_kind
         from pg_class c
         join pg_namespace n on n.oid = c.relnamespace
         where n.nspname != 'pg_catalog'
           and n.nspname != 'information_schema'
-          and c.relkind in ('r', 'p', 'f', 'v', 'm')
+          and c.relkind in ('r', 'p', 'f', 'v', 'm', 'S')
         union all
         select n.nspname as table_schema,
           format('%s(%s)', p.proname, pg_get_function_identity_arguments(p.oid)) as object_name,
@@ -377,6 +379,50 @@ impl Database for PostgresDriver {
       }
       Ok(output)
     }))
+  }
+
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(tokio::spawn(async move { query_with_pool(pool, query).await }))
+  }
+
+  fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
+    let oid = format!(
+      "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = '{}' and c.relname = '{}')",
+      super::lit(schema),
+      super::lit(name)
+    );
+    match detail {
+      ObjectDetail::Columns => format!(
+        "select a.attname::text, format_type(a.atttypid, a.atttypmod) || case when a.attnotnull then ' not null' else '' end || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), '') from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum where a.attrelid = {oid} and a.attnum > 0 and not a.attisdropped order by a.attnum"
+      ),
+      ObjectDetail::Indexes => format!(
+        "select c.relname::text, pg_get_indexdef(i.indexrelid) from pg_index i join pg_class c on c.oid = i.indexrelid where i.indrelid = {oid} order by 1"
+      ),
+      ObjectDetail::Keys => format!(
+        "select conname::text, pg_get_constraintdef(oid) from pg_constraint where conrelid = {oid} and contype != 'n' order by contype, conname"
+      ),
+      ObjectDetail::Triggers => format!(
+        "select tgname::text, pg_get_triggerdef(oid) from pg_trigger where tgrelid = {oid} and not tgisinternal order by 1"
+      ),
+    }
+  }
+
+  fn table_ddl_query(&self, schema: &str, table: &str) -> String {
+    let (schema, table) = (super::lit(schema), super::lit(table));
+    format!(
+      r#"with t as (select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = '{schema}' and c.relname = '{table}')
+select 'create table ' || quote_ident('{schema}') || '.' || quote_ident('{table}') || E' (\n'
+  || string_agg('  ' || quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)
+    || case when a.attnotnull then ' not null' else '' end
+    || coalesce(' default ' || pg_get_expr(d.adbin, d.adrelid), ''), E',\n' order by a.attnum)
+  || coalesce((select E',\n' || string_agg('  constraint ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid), E',\n' order by contype desc, conname) from pg_constraint where conrelid = (select oid from t) and contype != 'n'), '')
+  || E'\n);'
+  || coalesce((select E'\n' || string_agg(pg_get_indexdef(i.indexrelid) || ';', E'\n') from pg_index i where i.indrelid = (select oid from t) and not exists (select 1 from pg_constraint pc where pc.conindid = i.indexrelid)), '')
+  as ddl
+from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+where a.attrelid = (select oid from t) and a.attnum > 0 and not a.attisdropped"#
+    )
   }
 
   fn preview_rows_query(&self, schema: &str, table: &str) -> String {

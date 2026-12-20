@@ -6,6 +6,7 @@ use std::{
   sync::Arc,
 };
 
+use crate::action::ObjectDetail;
 use async_trait::async_trait;
 use color_eyre::eyre::{self, Result};
 use futures::stream::StreamExt;
@@ -357,6 +358,33 @@ impl Database for MySqlDriver {
       }
       Ok(output)
     }))
+  }
+
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(tokio::spawn(async move { query_with_pool(pool, query).await }))
+  }
+
+  fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
+    let (schema, name) = (super::lit(schema), super::lit(name));
+    match detail {
+      ObjectDetail::Columns => format!(
+        "select column_name, concat(column_type, if(is_nullable = 'NO', ' not null', ''), if(column_default is null, '', concat(' default ', column_default)), if(column_key = 'PRI', ' primary key', ''), if(extra = '', '', concat(' ', extra))) from information_schema.columns where table_schema = '{schema}' and table_name = '{name}' order by ordinal_position"
+      ),
+      ObjectDetail::Indexes => format!(
+        "select index_name, concat(if(non_unique = 0, 'unique ', ''), '(', group_concat(column_name order by seq_in_index separator ', '), ')') from information_schema.statistics where table_schema = '{schema}' and table_name = '{name}' group by index_name, non_unique order by index_name"
+      ),
+      ObjectDetail::Keys => format!(
+        "select tc.constraint_name, concat(lower(tc.constraint_type), ' (', coalesce(group_concat(k.column_name order by k.ordinal_position separator ', '), ''), ')', coalesce(concat(' references ', max(k.referenced_table_schema), '.', max(k.referenced_table_name), '(', group_concat(k.referenced_column_name order by k.ordinal_position separator ', '), ')'), '')) from information_schema.table_constraints tc left join information_schema.key_column_usage k on k.constraint_schema = tc.constraint_schema and k.constraint_name = tc.constraint_name and k.table_name = tc.table_name where tc.table_schema = '{schema}' and tc.table_name = '{name}' group by tc.constraint_name, tc.constraint_type order by 1"
+      ),
+      ObjectDetail::Triggers => format!(
+        "select trigger_name, concat(lower(action_timing), ' ', lower(event_manipulation), ' ', action_statement) from information_schema.triggers where event_object_schema = '{schema}' and event_object_table = '{name}' order by 1"
+      ),
+    }
+  }
+
+  fn table_ddl_query(&self, schema: &str, table: &str) -> String {
+    format!("show create table `{}`.`{}`", schema.replace('`', "``"), table.replace('`', "``"))
   }
 
   fn preview_rows_query(&self, schema: &str, table: &str) -> String {

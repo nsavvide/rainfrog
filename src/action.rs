@@ -11,14 +11,35 @@ pub enum MenuPreview {
   Definition,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MenuItemKind {
   Table,
   View { materialized: bool },
   Function,
+  Sequence,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The lazily loaded children of a table or view in the schema tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ObjectDetail {
+  Columns,
+  Indexes,
+  Keys,
+  Triggers,
+}
+
+impl ObjectDetail {
+  pub fn label(&self) -> &'static str {
+    match self {
+      Self::Columns => "columns",
+      Self::Indexes => "indexes",
+      Self::Keys => "keys",
+      Self::Triggers => "triggers",
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MenuTarget {
   pub schema: String,
   pub name: String,
@@ -68,6 +89,7 @@ pub enum Action {
   NextScreenMode,
   PrevScreenMode,
   LoadMenu,
+  LoadMenuDetail(MenuTarget, ObjectDetail),
   CopyData(String),
   RequestExportData(i64),
   ExportData(ExportFormat),

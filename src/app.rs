@@ -15,7 +15,7 @@ use strum::IntoEnumIterator;
 use tokio::sync::mpsc::{self};
 
 use crate::{
-  action::{Action, ExportFormat, MenuItemKind, MenuPreview},
+  action::{Action, ExportFormat, MenuItemKind, MenuPreview, MenuTarget, ObjectDetail},
   cli::{Cli, Driver},
   completion::{CompletionCoordinator, CompletionDatabaseEvent},
   components::{
@@ -87,6 +87,11 @@ impl ScreenMode {
   }
 }
 
+/// A query running beside the user's own, whose rows feed a panel instead of the results.
+enum BackgroundJob {
+  MenuDetail(MenuTarget, ObjectDetail),
+}
+
 pub struct AppState {
   pub driver: Driver,
   pub connection_name: String,
@@ -126,6 +131,7 @@ pub struct App {
   menu_width_percent: u16,
   tabs_height_percent: u16,
   data_fullscreen_restore: Option<(u16, u16)>,
+  background_jobs: Vec<(BackgroundJob, tokio::task::JoinHandle<Result<Rows>>)>,
 }
 
 fn footer_action_hints(keybindings: &KeyBindings, focus: Focus, action: &Action) -> Vec<String> {
@@ -275,6 +281,7 @@ impl App {
       menu_width_percent: DEFAULT_MENU_WIDTH_PERCENT,
       tabs_height_percent: DEFAULT_TABS_HEIGHT_PERCENT,
       data_fullscreen_restore: None,
+      background_jobs: Vec::new(),
     })
   }
 
@@ -398,6 +405,23 @@ impl App {
     keymap.get(&self.last_tick_key_events)
   }
 
+  async fn poll_background_jobs(&mut self) {
+    let mut i = 0;
+    while i < self.background_jobs.len() {
+      if !self.background_jobs[i].1.is_finished() {
+        i += 1;
+        continue;
+      }
+      let (job, handle) = self.background_jobs.swap_remove(i);
+      let rows = handle.await.unwrap_or_else(|e| Err(eyre!("background query failed: {e}")));
+      match job {
+        BackgroundJob::MenuDetail(target, detail) => {
+          self.components.menu.set_detail(target, detail, rows);
+        },
+      }
+    }
+  }
+
   fn resize_focused_section(&mut self, delta: i16) {
     match self.state.focus {
       Focus::Connections | Focus::Menu | Focus::History | Focus::Favorites => {
@@ -508,6 +532,7 @@ impl App {
           },
         }
       }
+      self.poll_background_jobs().await;
       if self.popup.is_some() {
         self.set_focus(Focus::PopUp);
       }
@@ -795,7 +820,19 @@ impl App {
               self.set_data_state(Some(Err(e)), None);
             },
           },
+          Action::LoadMenuDetail(target, detail) => {
+            let query = database.object_detail_query(&target.schema, &target.name, *detail);
+            match database.start_background_query(query) {
+              Ok(handle) => self
+                .background_jobs
+                .push((BackgroundJob::MenuDetail(target.clone(), *detail), handle)),
+              Err(e) => self.components.menu.set_detail(target.clone(), *detail, Err(e)),
+            }
+          },
           Action::MenuPreview(preview_type, target) => {
+            // DDL statements such as mysql's `show create table` are not all parseable
+            let bypass_parser =
+              *preview_type == MenuPreview::Definition && target.kind == MenuItemKind::Table;
             let preview_query = match preview_type {
               MenuPreview::Rows => match target.kind {
                 MenuItemKind::Function => {
@@ -824,7 +861,10 @@ impl App {
                 MenuItemKind::Function => database
                   .preview_function_definition_query(target.schema.as_str(), target.name.as_str()),
                 MenuItemKind::Table => {
-                  "select 'Definition preview is only available for views' as message".to_owned()
+                  database.table_ddl_query(target.schema.as_str(), target.name.as_str())
+                },
+                MenuItemKind::Sequence => {
+                  database.preview_rows_query(target.schema.as_str(), target.name.as_str())
                 },
               },
             };
@@ -833,7 +873,11 @@ impl App {
             ))?;
             action_tx.send(Action::FocusEditor)?;
             action_tx.send(Action::FocusMenu)?;
-            action_tx.send(Action::Query(vec![preview_query.clone()], false, false))?;
+            action_tx.send(Action::Query(
+              vec![preview_query.clone()],
+              bypass_parser,
+              bypass_parser,
+            ))?;
           },
 
           Action::RequestSaveFavorite(query_lines) => {
@@ -1178,6 +1222,7 @@ mod tests {
       menu_width_percent: DEFAULT_MENU_WIDTH_PERCENT,
       tabs_height_percent: DEFAULT_TABS_HEIGHT_PERCENT,
       data_fullscreen_restore: None,
+      background_jobs: Vec::new(),
     }
   }
 
@@ -1416,7 +1461,7 @@ mod tests {
     let mut app = test_app(Focus::Menu);
     app.config = toml::from_str(default_config_contents()).unwrap();
     let entries = app.keymap_entries(Focus::Menu);
-    assert_eq!(entries[0].label, "open / preview rows");
+    assert_eq!(entries[0].label, "browse rows / toggle");
     let schema = entries.iter().filter(|e| e.label == "go to schema panel").collect::<Vec<_>>();
     assert_eq!(schema.len(), 1);
     assert_eq!(schema[0].keys, "2 <alt+2> <ctrl+k>");

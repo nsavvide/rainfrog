@@ -6,6 +6,7 @@ use std::{
   sync::Arc,
 };
 
+use crate::action::ObjectDetail;
 use async_trait::async_trait;
 use color_eyre::eyre::{self, Result};
 use futures::stream::StreamExt;
@@ -14,6 +15,7 @@ use sqlx::{
   Column, Either, Row, ValueRef,
   sqlite::{Sqlite, SqliteConnectOptions, SqlitePoolOptions},
 };
+use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use super::{
@@ -267,6 +269,36 @@ impl Database for SqliteDriver {
       }
       Ok(output)
     }))
+  }
+
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(tokio::spawn(async move { query_with_pool(pool, query).await }))
+  }
+
+  fn object_detail_query(&self, _schema: &str, name: &str, detail: ObjectDetail) -> String {
+    let name = super::lit(name);
+    match detail {
+      ObjectDetail::Columns => format!(
+        "select name, type || case when \"notnull\" then ' not null' else '' end || coalesce(' default ' || dflt_value, '') || case when pk > 0 then ' primary key' else '' end from pragma_table_info('{name}') order by cid"
+      ),
+      ObjectDetail::Indexes => format!(
+        "select il.name, case when il.\"unique\" then 'unique ' else '' end || '(' || coalesce((select group_concat(ii.name, ', ') from pragma_index_info(il.name) ii), '') || ')' from pragma_index_list('{name}') il order by 1"
+      ),
+      ObjectDetail::Keys => format!(
+        "select 'foreign key ' || id, '(' || group_concat(\"from\", ', ') || ') references ' || \"table\" || '(' || group_concat(\"to\", ', ') || ')' from pragma_foreign_key_list('{name}') group by id order by id"
+      ),
+      ObjectDetail::Triggers => format!(
+        "select name, sql from sqlite_master where type = 'trigger' and tbl_name = '{name}' order by 1"
+      ),
+    }
+  }
+
+  fn table_ddl_query(&self, _schema: &str, table: &str) -> String {
+    format!(
+      "select group_concat(sql || ';', char(10) || char(10)) as ddl from sqlite_master where tbl_name = '{}' and sql is not null",
+      super::lit(table)
+    )
   }
 
   fn preview_rows_query(&self, schema: &str, table: &str) -> String {

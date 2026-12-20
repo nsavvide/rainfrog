@@ -13,6 +13,7 @@ use sqlparser::{
 };
 use tokio::task::JoinHandle;
 
+use crate::action::ObjectDetail;
 use crate::cli::{Cli, Driver};
 use crate::completion::{TableColumns, TableRef};
 
@@ -155,6 +156,15 @@ pub trait Database {
     tables: Vec<TableRef>,
   ) -> Result<JoinHandle<Result<Vec<TableColumns>>>>;
 
+  /// Runs a read-only query on its own connection, leaving the results pane alone.
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>>;
+
+  /// Returns a query listing one kind of child of a table or view as `(name, detail)` rows.
+  fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String;
+
+  /// Returns a query whose single cell is the DDL of a table.
+  fn table_ddl_query(&self, schema: &str, table: &str) -> String;
+
   /// Returns a query that can be used to preview the rows in a table.
   fn preview_rows_query(&self, schema: &str, table: &str) -> String;
 
@@ -177,6 +187,11 @@ pub trait Database {
   fn preview_function_definition_query(&self, _schema: &str, _function: &str) -> String {
     "select 'Function definition preview is not available for this driver' as message".to_owned()
   }
+}
+
+/// Escapes a value for use inside a single-quoted SQL string literal.
+pub fn lit(value: &str) -> String {
+  value.replace('\'', "''")
 }
 
 fn get_first_query(query: String, driver: Driver) -> Result<(String, Statement), ParseError> {

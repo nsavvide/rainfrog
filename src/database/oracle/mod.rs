@@ -2,6 +2,7 @@ mod connect_options;
 
 use std::sync::Arc;
 
+use crate::action::ObjectDetail;
 use async_trait::async_trait;
 use color_eyre::eyre::Result;
 use connect_options::OracleConnectOptions;
@@ -333,6 +334,9 @@ impl Database for OracleDriver {
       select user, mview_name, 'materialized_view' as object_kind
         from user_mviews
       union all
+      select user, sequence_name, 'sequence' as object_kind
+        from user_sequences
+      union all
       select user, object_name, 'function' as object_kind
         from user_objects
         where object_type = 'FUNCTION'
@@ -358,6 +362,37 @@ impl Database for OracleDriver {
       }
       Ok(output)
     }))
+  }
+
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(task::spawn_blocking(move || query_with_pool(&pool, &query)))
+  }
+
+  fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
+    let (schema, name) = (super::lit(schema), super::lit(name));
+    match detail {
+      ObjectDetail::Columns => format!(
+        "select column_name, data_type || case when data_type in ('VARCHAR2', 'CHAR', 'NVARCHAR2', 'NCHAR', 'RAW') then '(' || data_length || ')' end || case when nullable = 'N' then ' not null' end from all_tab_columns where owner = '{schema}' and table_name = '{name}' order by column_id"
+      ),
+      ObjectDetail::Indexes => format!(
+        "select i.index_name, case when i.uniqueness = 'UNIQUE' then 'unique ' end || '(' || listagg(c.column_name, ', ') within group (order by c.column_position) || ')' from all_indexes i join all_ind_columns c on c.index_owner = i.owner and c.index_name = i.index_name where i.table_owner = '{schema}' and i.table_name = '{name}' group by i.index_name, i.uniqueness order by 1"
+      ),
+      ObjectDetail::Keys => format!(
+        "select c.constraint_name, decode(c.constraint_type, 'P', 'primary key', 'U', 'unique', 'R', 'foreign key', 'C', 'check', c.constraint_type) || ' (' || listagg(cc.column_name, ', ') within group (order by cc.position) || ')' from all_constraints c left join all_cons_columns cc on cc.owner = c.owner and cc.constraint_name = c.constraint_name where c.owner = '{schema}' and c.table_name = '{name}' group by c.constraint_name, c.constraint_type order by 1"
+      ),
+      ObjectDetail::Triggers => format!(
+        "select trigger_name, lower(trigger_type || ' ' || triggering_event) from all_triggers where table_owner = '{schema}' and table_name = '{name}' order by 1"
+      ),
+    }
+  }
+
+  fn table_ddl_query(&self, schema: &str, table: &str) -> String {
+    format!(
+      "select dbms_metadata.get_ddl('TABLE', '{}', '{}') as ddl from dual",
+      super::lit(table),
+      super::lit(schema)
+    )
   }
 
   fn preview_rows_query(&self, schema: &str, table: &str) -> String {

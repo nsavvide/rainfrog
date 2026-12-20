@@ -5,6 +5,7 @@ use std::{
   sync::atomic::AtomicBool,
 };
 
+use crate::action::ObjectDetail;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime};
 use color_eyre::eyre::{self, Result};
@@ -12,6 +13,7 @@ use duckdb::{
   Connection,
   types::{OrderedMap, TimeUnit, Value as DuckValue},
 };
+use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 mod worker;
@@ -141,6 +143,37 @@ impl Database for DuckDbDriver {
       Ok(output)
     })?;
     Ok(tokio::spawn(request.wait().in_current_span()))
+  }
+
+  fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>> {
+    let request = self
+      .worker()?
+      .submit(move |connection, cancelled| run_query(connection, &query, cancelled))?;
+    Ok(tokio::spawn(request.wait().in_current_span()))
+  }
+
+  fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
+    let (schema, name) = (super::lit(schema), super::lit(name));
+    match detail {
+      ObjectDetail::Columns => format!(
+        "select column_name, data_type || case when is_nullable = 'NO' then ' not null' else '' end || coalesce(' default ' || column_default, '') from information_schema.columns where table_schema = '{schema}' and table_name = '{name}' order by ordinal_position"
+      ),
+      ObjectDetail::Indexes => format!(
+        "select index_name, coalesce(sql, expressions) from duckdb_indexes() where schema_name = '{schema}' and table_name = '{name}' order by 1"
+      ),
+      ObjectDetail::Keys => format!(
+        "select coalesce(constraint_name, lower(constraint_type)), constraint_text from duckdb_constraints() where schema_name = '{schema}' and table_name = '{name}' and constraint_type != 'NOT NULL' order by 1"
+      ),
+      ObjectDetail::Triggers => "select null, null where false".to_owned(),
+    }
+  }
+
+  fn table_ddl_query(&self, schema: &str, table: &str) -> String {
+    format!(
+      "select sql from duckdb_tables() where schema_name = '{}' and table_name = '{}'",
+      super::lit(schema),
+      super::lit(table)
+    )
   }
 
   fn preview_rows_query(&self, schema: &str, table: &str) -> String {
