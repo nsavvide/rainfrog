@@ -616,7 +616,7 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
           self.explain_height = rows.rows.len() as u16;
           self.explain_scroll = Some(ExplainOffsets { y_offset: 0, x_offset: 0 });
           self.data_state =
-            DataState::Explain(Text::from_iter(rows.rows.iter().map(|r| r.join(" "))));
+            DataState::Explain(Text::from_iter(rows.rows.iter().map(|r| plan_line(r.join(" ")))));
         } else {
           self.rebuild_table(&rows);
           if let Some(column) = previous_column {
@@ -1239,8 +1239,47 @@ impl TableForYank {
   }
 }
 
+/// Colours one line of a query plan: plan nodes stand out, full scans warn, and costs and
+/// timings fade so the shape of the plan reads first.
+fn plan_line(line: String) -> Line<'static> {
+  let warn = ["Seq Scan", "SCAN ", "Nested Loop", "Sort Method: external", "Disk:", "FULL"]
+    .iter()
+    .any(|w| line.contains(w));
+  let node_style =
+    if warn { Style::new().fg(Color::Yellow).bold() } else { Style::new().fg(Color::Cyan).bold() };
+  let indent = line.len() - line.trim_start().len();
+  let (indent_text, rest) = line.split_at(indent);
+  let (arrow, rest) = rest.strip_prefix("->").map_or(("", rest), |r| ("->", r));
+  let detail_start = rest.find("  (").or_else(|| rest.find(" (cost=")).unwrap_or(rest.len());
+  let (node, detail) = rest.split_at(detail_start);
+  let is_node =
+    !arrow.is_empty() || indent == 0 || rest.contains("SCAN") || rest.contains("SEARCH");
+  if !is_node {
+    return Line::from(Span::styled(line.clone(), Style::new().dim()));
+  }
+  Line::from(vec![
+    Span::raw(indent_text.to_owned()),
+    Span::styled(arrow.to_owned(), Style::new().dim()),
+    Span::styled(node.to_owned(), node_style),
+    Span::styled(detail.to_owned(), Style::new().dim()),
+  ])
+}
+
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn plan_lines_highlight_nodes_and_warn_on_scans() {
+    let seq =
+      super::plan_line("  ->  Seq Scan on part  (cost=0.00..27.00 rows=1700 width=4)".into());
+    assert_eq!(seq.spans[2].content, "  Seq Scan on part");
+    assert_eq!(seq.spans[2].style.fg, Some(Color::Yellow));
+    assert!(seq.spans[3].content.starts_with("  (cost="));
+    let index = super::plan_line("->  Index Scan using part_pkey on part  (cost=0.1..8.1)".into());
+    assert_eq!(index.spans[2].style.fg, Some(Color::Cyan));
+    let detail = super::plan_line("        Group Key: r.name".into());
+    assert_eq!(detail.spans.len(), 1);
+  }
+
   use super::*;
 
   #[test]

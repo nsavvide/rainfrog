@@ -413,6 +413,27 @@ impl Database for PostgresDriver {
     }
   }
 
+  fn monitor_query(&self, monitor: super::Monitor) -> Option<&'static str> {
+    Some(match monitor {
+      super::Monitor::Sessions => {
+        "select pid, usename as user, datname as database, application_name as application, \
+         client_addr as client, state, wait_event_type || ': ' || wait_event as waiting_on, \
+         pg_blocking_pids(pid) as blocked_by, now() - xact_start as transaction_age, \
+         now() - query_start as query_age, query \
+         from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid() \
+         order by cardinality(pg_blocking_pids(pid)) desc, query_start nulls last"
+      },
+      super::Monitor::Locks => {
+        "select l.pid, a.usename as user, l.locktype, l.mode, l.granted, \
+         coalesce(c.relname, l.relation::text) as relation, l.transactionid::text as transaction, \
+         pg_blocking_pids(l.pid) as blocked_by, a.query \
+         from pg_locks l left join pg_class c on c.oid = l.relation \
+         left join pg_stat_activity a on a.pid = l.pid \
+         where l.pid <> pg_backend_pid() order by l.granted, l.pid"
+      },
+    })
+  }
+
   fn table_keys_query(&self, schema: &str, table: &str) -> String {
     let oid = format!(
       "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = '{}' and c.relname = '{}')",

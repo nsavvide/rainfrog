@@ -172,6 +172,11 @@ pub trait Database {
   /// table's foreign keys and `ref` for other tables' foreign keys pointing at this one.
   fn table_keys_query(&self, schema: &str, table: &str) -> String;
 
+  /// A query showing the server's sessions or locks, where the driver has one.
+  fn monitor_query(&self, monitor: Monitor) -> Option<&'static str> {
+    None
+  }
+
   /// Returns a query whose single cell is the DDL of a table.
   fn table_ddl_query(&self, schema: &str, table: &str) -> String;
 
@@ -211,6 +216,12 @@ pub(crate) fn check_one_row(statement: &str, affected: u64) -> Result<()> {
 
 pub(crate) fn batch_result(affected: u64) -> Rows {
   Rows { headers: Vec::new(), rows: Vec::new(), rows_affected: Some(affected) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Monitor {
+  Sessions,
+  Locks,
 }
 
 /// Escapes a value for use inside a single-quoted SQL string literal.

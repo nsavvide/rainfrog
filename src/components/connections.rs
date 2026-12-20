@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{prelude::*, widgets::*};
 
 use super::{Component, Frame, KeyHint, hint};
-use crate::{action::Action, app::AppState, config::Config, focus::Focus};
+use crate::{action::Action, app::AppState, config::Config, database::Monitor, focus::Focus};
 
 /// The lazygit "status" panel: the saved connections, with the current one marked.
 #[derive(Default)]
@@ -27,6 +27,8 @@ impl Component for Connections {
 
   fn key_hints(&self) -> Vec<KeyHint> {
     vec![
+      hint('a', "session monitor"),
+      hint('L', "lock monitor"),
       hint('j', "next connection"),
       hint('k', "previous connection"),
       KeyHint::new(KeyCode::Enter, "switch to connection"),
@@ -34,8 +36,14 @@ impl Component for Connections {
   }
 
   fn handle_key_events(&mut self, key: KeyEvent, app_state: &AppState) -> Result<Option<Action>> {
-    if app_state.focus != Focus::Connections || self.names.is_empty() {
+    if app_state.focus != Focus::Connections {
       return Ok(None);
+    }
+    match key.code {
+      KeyCode::Char('a') => return Ok(Some(Action::ShowMonitor(Monitor::Sessions))),
+      KeyCode::Char('L') => return Ok(Some(Action::ShowMonitor(Monitor::Locks))),
+      _ if self.names.is_empty() => return Ok(None),
+      _ => {},
     }
     let last = self.names.len() - 1;
     let current = self.list_state.selected().unwrap_or(0);

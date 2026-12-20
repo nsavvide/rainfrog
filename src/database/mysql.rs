@@ -388,6 +388,21 @@ impl Database for MySqlDriver {
     }
   }
 
+  fn monitor_query(&self, monitor: super::Monitor) -> Option<&'static str> {
+    Some(match monitor {
+      super::Monitor::Sessions => {
+        "select id, user, host, db, command, time, state, info as query \
+         from information_schema.processlist where id <> connection_id() order by time desc"
+      },
+      super::Monitor::Locks => {
+        "select l.thread_id, l.object_schema, l.object_name, l.lock_type, l.lock_mode, \
+         l.lock_status, l.lock_data, w.blocking_engine_transaction_id as blocked_by_transaction \
+         from performance_schema.data_locks l left join performance_schema.data_lock_waits w \
+         on w.requesting_engine_lock_id = l.engine_lock_id order by l.lock_status, l.thread_id"
+      },
+    })
+  }
+
   fn table_keys_query(&self, schema: &str, table: &str) -> String {
     let (schema, table) = (super::lit(schema), super::lit(table));
     format!(

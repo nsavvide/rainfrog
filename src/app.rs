@@ -787,6 +787,18 @@ impl App {
             self.last_tick_key_events.drain(..);
           },
           Action::Quit => self.should_quit = true,
+          Action::ShowMonitor(monitor) if !self.state.query_task_running => {
+            match database.monitor_query(*monitor) {
+              Some(query) => {
+                action_tx.send(Action::Query(vec![query.to_owned()], false, false))?;
+                action_tx.send(Action::FocusData)?;
+              },
+              None => self.set_popup(Box::new(Message::new(
+                "not available",
+                format!("the {:?} monitor is not available for {:?}", monitor, self.state.driver),
+              ))),
+            }
+          },
           Action::SwitchConnection(name) => {
             self.switch_to = Some(name.clone());
             self.should_quit = true;

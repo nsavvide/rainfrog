@@ -206,6 +206,35 @@ impl Editor<'_> {
           (self.tab + count - 1) % count
         });
       },
+      Key::Char(c @ ('x' | 'X')) => {
+        use crate::cli::Driver;
+        let analyze = c == 'X';
+        let prefix = match app_state.driver {
+          Driver::Postgres | Driver::MySql if analyze => Some("explain analyze "),
+          Driver::Sqlite => Some("explain query plan "),
+          #[cfg(feature = "duckdb")]
+          Driver::DuckDb if analyze => Some("explain analyze "),
+          #[cfg(feature = "oracle")]
+          Driver::Oracle => None,
+          _ => Some("explain "),
+        };
+        match (prefix, &self.command_tx) {
+          (Some(prefix), Some(sender)) if !app_state.query_task_running => {
+            let mut lines = self.query_lines_to_submit();
+            if let Some(first) = lines.iter_mut().find(|l| !l.trim().is_empty()) {
+              first.insert_str(0, prefix);
+              let _ = sender.send(Action::Query(lines, false, false));
+            }
+            self.completion.dismiss();
+            self.cancel_completion();
+            self.vim_state = Vim::new(Mode::Normal);
+            let _ = self.vim_state.register_action_handler(self.command_tx.clone());
+            self.cursor_style = Mode::Normal.cursor_style();
+          },
+          (None, _) => self.search_message = Some("no explain for this database".to_owned()),
+          _ => {},
+        }
+      },
       Key::Char('F') => match format_sql(&self.textarea.lines().join("\n"), app_state.driver) {
         Ok(formatted) => {
           // keeps the old text in the undo history
@@ -613,6 +642,12 @@ impl Component for Editor<'_> {
       KeyHint::new(KeyCode::Char('N'), "previous match"),
       KeyHint::new(KeyCode::Char('i'), "insert mode"),
       KeyHint::new(KeyCode::Char('v'), "visual mode"),
+      KeyHint::with_modifiers(KeyCode::Char('x'), KeyModifiers::ALT, "explain query"),
+      KeyHint::with_modifiers(
+        KeyCode::Char('X'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+        "explain analyze (runs it)",
+      ),
       KeyHint::with_modifiers(KeyCode::Char('t'), KeyModifiers::ALT, "new query tab"),
       KeyHint::with_modifiers(KeyCode::Char('w'), KeyModifiers::ALT, "close query tab"),
       KeyHint::with_modifiers(KeyCode::Char('n'), KeyModifiers::ALT, "next query tab"),
