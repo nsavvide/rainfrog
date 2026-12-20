@@ -426,7 +426,17 @@ pub fn key_event_to_string(key_event: &KeyEvent) -> String {
   key
 }
 
-fn key_sequence_to_hint(key_sequence: &[KeyEvent]) -> String {
+/// How a key reads in the footer and the keybindings menu: `y`, `R`, `<ctrl+f>`.
+pub fn display_key(key: &KeyEvent) -> String {
+  if let KeyCode::Char(c) = key.code
+    && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+  {
+    return if c == ' ' { "<space>".to_owned() } else { c.to_string() };
+  }
+  key_sequence_to_hint(std::slice::from_ref(key))
+}
+
+pub fn key_sequence_to_hint(key_sequence: &[KeyEvent]) -> String {
   key_sequence
     .iter()
     .map(|key| {

@@ -10,6 +10,7 @@ pub mod confirm_query;
 pub mod confirm_tx;
 pub mod confirm_yank;
 pub mod exporting;
+pub mod keymap;
 pub mod name_favorite;
 
 // since popups are meant to overlay the entire app and capture
@@ -27,6 +28,7 @@ pub enum PopUpPayload {
   ConfirmExport(bool),
   ConfirmYank(bool),
   NamedFavorite(String, Vec<String>),
+  RunKeymap(keymap::KeymapRun),
 }
 
 pub trait PopUp {
@@ -40,6 +42,12 @@ pub trait PopUp {
   #[allow(unused_variables)]
   fn handle_paste_events(&mut self, text: &str, app_state: &mut AppState) -> Result<()> {
     Ok(())
+  }
+
+  /// Draw the popup itself instead of the default confirm box. Returns false to use the box.
+  #[allow(unused_variables)]
+  fn render(&self, frame: &mut ratatui::Frame, area: ratatui::layout::Rect) -> bool {
+    false
   }
 
   #[allow(unused_variables)]

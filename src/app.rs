@@ -8,7 +8,7 @@ use ratatui::{
   prelude::Rect,
   style::{Color, Style},
   text::Line,
-  widgets::{Block, Borders, Clear, Padding, Paragraph, Tabs, Wrap},
+  widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
 };
 use sqlparser::ast::Statement;
 use strum::IntoEnumIterator;
@@ -19,26 +19,45 @@ use crate::{
   cli::{Cli, Driver},
   completion::{CompletionCoordinator, CompletionDatabaseEvent},
   components::{
-    Component, ComponentImpls,
+    Component, ComponentImpls, KeyHint,
+    connections::Connections,
     data::{Data, DataComponent},
     editor::Editor,
     favorites::{FavoriteEntries, Favorites},
     history::History,
     menu::{Menu, MenuComponent},
   },
-  config::{Config, KeyBindings},
+  config::{Config, KeyBindings, display_key},
   database::{self, Database, DbTaskResult, ExecutionType, Rows},
   external_editor,
   focus::Focus,
   history::{HISTORY_LIMIT, HistoryEntry, HistoryStore},
   popups::{
-    PopUp, PopUpPayload, confirm_bypass::ConfirmBypass, confirm_export::ConfirmExport,
-    confirm_query::ConfirmQuery, confirm_tx::ConfirmTx, confirm_yank::ConfirmYank,
-    exporting::Exporting, name_favorite::NameFavorite,
+    PopUp, PopUpPayload,
+    confirm_bypass::ConfirmBypass,
+    confirm_export::ConfirmExport,
+    confirm_query::ConfirmQuery,
+    confirm_tx::ConfirmTx,
+    confirm_yank::ConfirmYank,
+    exporting::Exporting,
+    keymap::{Keymap, KeymapEntry, KeymapRun},
+    name_favorite::NameFavorite,
   },
   tui,
   ui::center,
 };
+
+fn panel_name(focus: Focus) -> &'static str {
+  match focus {
+    Focus::Connections => "connection",
+    Focus::Menu => "schema",
+    Focus::History => "history",
+    Focus::Favorites => "favorites",
+    Focus::Editor => "query",
+    Focus::Data => "results",
+    Focus::PopUp => "popup",
+  }
+}
 
 const DEFAULT_MENU_WIDTH_PERCENT: u16 = 25;
 const DEFAULT_TABS_HEIGHT_PERCENT: u16 = 45;
@@ -50,8 +69,27 @@ fn resized_percent(percent: u16, delta: i16) -> u16 {
   (percent as i16 + delta).clamp(MIN_SECTION_PERCENT as i16, MAX_SECTION_PERCENT as i16) as u16
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ScreenMode {
+  #[default]
+  Normal,
+  Half,
+  Full,
+}
+
+impl ScreenMode {
+  fn cycled(self, forwards: bool) -> Self {
+    match (self, forwards) {
+      (Self::Normal, true) | (Self::Full, false) => Self::Half,
+      (Self::Half, true) | (Self::Normal, false) => Self::Full,
+      (Self::Full, true) | (Self::Half, false) => Self::Normal,
+    }
+  }
+}
+
 pub struct AppState {
   pub driver: Driver,
+  pub connection_name: String,
   pub focus: Focus,
   pub history: Vec<HistoryEntry>,
   pub favorites: FavoriteEntries,
@@ -61,6 +99,7 @@ pub struct AppState {
 }
 
 pub struct Components<'a> {
+  pub connections: Box<dyn Component>,
   pub menu: Box<dyn MenuComponent<'a>>,
   pub editor: Box<dyn Component>,
   pub history: Box<dyn Component>,
@@ -77,8 +116,11 @@ pub struct App {
   pub last_frame_mouse_event: Option<MouseEvent>,
   pub state: AppState,
   history_store: Option<HistoryStore>,
-  last_focused_tab: Focus,
+  last_side_focus: Focus,
   last_focused_component: Focus,
+  screen_mode: ScreenMode,
+  // a key chosen in the keybindings menu, handled as if it was just pressed
+  pending_key: Option<KeyEvent>,
   popup: Option<Box<dyn PopUp>>,
   completion: CompletionCoordinator,
   menu_width_percent: u16,
@@ -86,66 +128,89 @@ pub struct App {
   data_fullscreen_restore: Option<(u16, u16)>,
 }
 
-fn format_footer_key_hint(hint: &str) -> String {
-  let Some(inner) = hint.strip_prefix('<').and_then(|hint| hint.strip_suffix('>')) else {
-    return hint.to_owned();
-  };
-  if inner.chars().count() == 1 {
-    inner.to_owned()
-  } else {
-    format!("<{}>", inner.replace('+', " + "))
-  }
-}
-
 fn footer_action_hints(keybindings: &KeyBindings, focus: Focus, action: &Action) -> Vec<String> {
   keybindings
-    .hints_for_action(focus, action)
-    .iter()
-    .map(|hint| format_footer_key_hint(hint))
-    .collect()
+    .get(&focus)
+    .map(|bindings| {
+      let mut hints = bindings
+        .iter()
+        .filter(|(_, configured)| *configured == action)
+        .map(|(keys, _)| keys.iter().map(display_key).collect::<String>())
+        .collect::<Vec<_>>();
+      hints.sort_unstable_by_key(|hint| (hint.chars().count(), hint.clone()));
+      hints
+    })
+    .unwrap_or_default()
 }
 
-fn footer_help_text(config: &Config, focus: Focus, query_task_running: bool) -> String {
-  let abort_hints = footer_action_hints(&config.keybindings, focus, &Action::AbortQuery).join("|");
-  let abort = if query_task_running && focus != Focus::PopUp && !abort_hints.is_empty() {
-    format!("[{abort_hints}] abort ")
-  } else {
-    String::new()
-  };
+const FOOTER_HINT_COUNT: usize = 6;
 
-  let contextual = match focus {
-    Focus::Menu =>
-      "[R] refresh [j|↓] down [k|↑] up [l|<enter>] table list [h|󰁮 ] schema list [y] copy name [/] search [g] top [G] bottom".to_owned(),
-    Focus::Editor if !query_task_running => {
-      let mut execute_hints = vec!["<alt + enter>".to_owned()];
-      for hint in footer_action_hints(&config.keybindings, focus, &Action::SubmitEditorQuery) {
-        if !execute_hints.contains(&hint) {
-          execute_hints.push(hint);
-        }
+/// lazygit's footer: `label: key` for the panel's main keys, then how to see the rest.
+fn footer_help_text(
+  config: &Config,
+  focus: Focus,
+  query_task_running: bool,
+  panel_hints: &[KeyHint],
+) -> String {
+  let configured = |action: &Action, label: &str| {
+    let hints = footer_action_hints(&config.keybindings, focus, action);
+    (!hints.is_empty()).then(|| format!("{label}: {}", hints.join("/")))
+  };
+  let mut parts = Vec::new();
+  if focus == Focus::PopUp {
+    parts.push("cancel: <esc>".to_owned());
+  } else if query_task_running {
+    parts.extend(configured(&Action::AbortQuery, "abort"));
+  }
+  if focus == Focus::Editor && !query_task_running {
+    let mut execute = vec!["<alt+enter>".to_owned()];
+    for hint in footer_action_hints(&config.keybindings, focus, &Action::SubmitEditorQuery) {
+      if !execute.contains(&hint) {
+        execute.push(hint);
       }
-      let execute_hints = execute_hints.join("|");
-      let external_editor_hints =
-        footer_action_hints(&config.keybindings, focus, &Action::RequestExternalEditor).join("|");
-      let external_editor = if external_editor_hints.is_empty() {
-        String::new()
-      } else {
-        format!(" [{external_editor_hints}] external editor")
-      };
-      format!(
-        "[{execute_hints}] execute query{external_editor} [<ctrl + f>|<alt + f>] save query to favorites"
-      )
-    },
-    Focus::History =>
-      "[j|↓] down [k|↑] up [<enter>] execute query [y] copy query [I] edit query [D] clear history".to_owned(),
-    Focus::Favorites =>
-      "[j|↓] down [k|↑] up [y] copy query [I] edit query [D] delete entry [/] search [<esc>] clear search".to_owned(),
-    Focus::Data if !query_task_running =>
-      "[F] toggle full screen [P] export [j|↓] next row [k|↑] prev row [w|e] next col [b] prev col [v] select field [V] select row [y] copy [Y] copy all [g] top [G] bottom [0] first col [$] last col".to_owned(),
-    Focus::PopUp => "[<esc>] cancel".to_owned(),
-    _ => String::new(),
-  };
+    }
+    parts.push(format!("execute: {}", execute.join("/")));
+    parts.extend(configured(&Action::RequestExternalEditor, "external editor"));
+  }
+  if focus != Focus::PopUp && !(focus == Focus::Data && query_task_running) {
+    parts.extend(
+      panel_hints
+        .iter()
+        .take(FOOTER_HINT_COUNT)
+        .map(|hint| format!("{}: {}", hint.label, display_key(&hint.key))),
+    );
+    parts.extend(configured(&Action::Help, "keybindings"));
+  }
+  parts.join(" | ")
+}
 
-  format!("{abort}{contextual}")
+fn action_label(action: &Action) -> String {
+  match action {
+    Action::Quit => "quit",
+    Action::AbortQuery => "abort running query",
+    Action::Help => "keybindings",
+    Action::FocusConnections => "go to connection panel",
+    Action::FocusMenu => "go to schema panel",
+    Action::FocusHistory => "go to history panel",
+    Action::FocusFavorites => "go to favorites panel",
+    Action::FocusEditor => "go to query editor",
+    Action::FocusData => "go to results",
+    Action::CycleFocusForwards => "next panel",
+    Action::CycleFocusBackwards => "previous panel",
+    Action::NextScreenMode => "next screen mode (normal/half/full)",
+    Action::PrevScreenMode => "previous screen mode",
+    Action::IncreaseSectionSize => "grow panel",
+    Action::DecreaseSectionSize => "shrink panel",
+    Action::SubmitEditorQuery => "execute query",
+    Action::SubmitEditorQueryBypassParser => "execute query without parsing it",
+    Action::TriggerCompletion => "autocomplete",
+    Action::RequestExternalEditor => "open query in external editor",
+    Action::ToggleDataFullscreen => "toggle fullscreen results",
+    Action::LoadMenu => "refresh schema",
+    Action::ClearHistory => "clear history",
+    other => return other.to_string(),
+  }
+  .to_owned()
 }
 
 impl App {
@@ -178,6 +243,7 @@ impl App {
 
     Ok(Self {
       components: Components {
+        connections: Box::new(Connections::new()),
         menu: Box::new(menu),
         editor: Box::new(editor),
         history: Box::new(history),
@@ -191,6 +257,7 @@ impl App {
       last_frame_mouse_event: None,
       state: AppState {
         driver: Driver::Postgres,
+        connection_name: String::new(),
         focus,
         history: history_entries,
         last_query_start: None,
@@ -199,8 +266,10 @@ impl App {
         query_task_running: false,
       },
       history_store,
-      last_focused_tab: Focus::Editor,
+      last_side_focus: Focus::Menu,
       last_focused_component: focus,
+      screen_mode: ScreenMode::Normal,
+      pending_key: None,
       popup: None,
       completion,
       menu_width_percent: DEFAULT_MENU_WIDTH_PERCENT,
@@ -252,9 +321,53 @@ impl App {
       self.popup = None;
       self.last_focused_component = focus;
     }
-    if focus == Focus::Editor || focus == Focus::History || focus == Focus::Favorites {
-      self.last_focused_tab = focus;
+    if focus.is_side_panel() {
+      self.last_side_focus = focus;
     }
+  }
+
+  /// The panel the user is working in, even while a popup sits on top of it.
+  fn working_focus(&self) -> Focus {
+    if self.state.focus == Focus::PopUp { self.last_focused_component } else { self.state.focus }
+  }
+
+  fn panel_key_hints(&self, focus: Focus) -> Vec<KeyHint> {
+    match focus {
+      Focus::Connections => self.components.connections.key_hints(),
+      Focus::Menu => self.components.menu.key_hints(),
+      Focus::Editor => self.components.editor.key_hints(),
+      Focus::History => self.components.history.key_hints(),
+      Focus::Favorites => self.components.favorites.key_hints(),
+      Focus::Data => self.components.data.key_hints(),
+      Focus::PopUp => Vec::new(),
+    }
+  }
+
+  /// Everything the focused panel answers to: its own keys first, then the configured ones,
+  /// grouped by action.
+  fn keymap_entries(&self, focus: Focus) -> Vec<KeymapEntry> {
+    let mut entries: Vec<KeymapEntry> = self
+      .panel_key_hints(focus)
+      .into_iter()
+      .map(|hint| KeymapEntry {
+        keys: display_key(&hint.key),
+        label: hint.label.to_owned(),
+        run: KeymapRun::Key(hint.key),
+      })
+      .collect();
+    let mut configured: Vec<(String, Action)> = Vec::new();
+    for (_, action) in self.config.keybindings.get(&focus).into_iter().flatten() {
+      if *action != Action::NoOp && !configured.iter().any(|(_, a)| a == action) {
+        configured.push((action_label(action), action.clone()));
+      }
+    }
+    configured.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.extend(configured.into_iter().map(|(label, action)| KeymapEntry {
+      keys: footer_action_hints(&self.config.keybindings, focus, &action).join(" "),
+      label,
+      run: KeymapRun::Action(action),
+    }));
+    entries
   }
 
   fn set_popup(&mut self, popup: Box<dyn PopUp>) {
@@ -285,21 +398,12 @@ impl App {
     keymap.get(&self.last_tick_key_events)
   }
 
-  fn last_focused_tab(&mut self) {
-    match self.last_focused_tab {
-      Focus::Editor => self.set_focus(Focus::Editor),
-      Focus::History => self.set_focus(Focus::History),
-      Focus::Favorites => self.set_focus(Focus::Favorites),
-      _ => {},
-    }
-  }
-
   fn resize_focused_section(&mut self, delta: i16) {
     match self.state.focus {
-      Focus::Menu => {
+      Focus::Connections | Focus::Menu | Focus::History | Focus::Favorites => {
         self.menu_width_percent = resized_percent(self.menu_width_percent, delta);
       },
-      Focus::Editor | Focus::History | Focus::Favorites => {
+      Focus::Editor => {
         self.tabs_height_percent = resized_percent(self.tabs_height_percent, delta);
       },
       // the stored percentage is the upper section's share, so growing
@@ -327,13 +431,8 @@ impl App {
   }
 
   fn last_focused_component(&mut self) {
-    match self.last_focused_component {
-      Focus::Menu => self.set_focus(Focus::Menu),
-      Focus::Editor => self.set_focus(Focus::Editor),
-      Focus::Data => self.set_focus(Focus::Data),
-      Focus::History => self.set_focus(Focus::History),
-      Focus::Favorites => self.set_focus(Focus::Favorites),
-      Focus::PopUp => {},
+    if self.last_focused_component != Focus::PopUp {
+      self.set_focus(self.last_focused_component);
     }
   }
 
@@ -351,6 +450,7 @@ impl App {
     self.completion.set_builtin_functions(database.builtin_functions());
     let default_title = database.init(args.clone()).await?;
     let terminal_title = args.connection_name.clone().unwrap_or(default_title);
+    self.state.connection_name = terminal_title.clone();
     tracing::Span::current().record("conn", terminal_title.as_str());
     let (action_tx, mut action_rx) = mpsc::unbounded_channel();
     log::info!("driver: {driver:?}, connection: {terminal_title}");
@@ -364,12 +464,14 @@ impl App {
     #[cfg(feature = "arboard")]
     let mut clipboard = Clipboard::new();
 
+    self.components.connections.register_action_handler(action_tx.clone())?;
     self.components.menu.register_action_handler(action_tx.clone())?;
     self.components.editor.register_action_handler(action_tx.clone())?;
     self.components.history.register_action_handler(action_tx.clone())?;
     self.components.data.register_action_handler(action_tx.clone())?;
     self.components.favorites.register_action_handler(action_tx.clone())?;
 
+    self.components.connections.register_config_handler(self.config.clone())?;
     self.components.menu.register_config_handler(self.config.clone())?;
     self.components.editor.register_config_handler(self.config.clone())?;
     self.components.history.register_config_handler(self.config.clone())?;
@@ -377,6 +479,12 @@ impl App {
     self.components.favorites.register_config_handler(self.config.clone())?;
 
     let size = tui.size()?;
+    self.components.connections.init(Rect {
+      width: size.width,
+      height: size.height,
+      x: 0,
+      y: 0,
+    })?;
     self.components.menu.init(Rect { width: size.width, height: size.height, x: 0, y: 0 })?;
     self.components.editor.init(Rect { width: size.width, height: size.height, x: 0, y: 0 })?;
     self.components.history.init(Rect { width: size.width, height: size.height, x: 0, y: 0 })?;
@@ -422,7 +530,11 @@ impl App {
           self.state.query_task_running = false;
         },
       }
-      if let Some(e) = tui.next().await {
+      let next_event = match self.pending_key.take() {
+        Some(key) => Some(tui::Event::Key(key)),
+        None => tui.next().await,
+      };
+      if let Some(e) = next_event {
         let mut event_consumed = false;
         match e {
           tui::Event::Quit => action_tx.send(Action::Quit)?,
@@ -483,6 +595,13 @@ impl App {
                 Some(PopUpPayload::Cancel) => {
                   self.last_focused_component();
                 },
+                Some(PopUpPayload::RunKeymap(run)) => {
+                  self.last_focused_component();
+                  match run {
+                    KeymapRun::Action(action) => action_tx.send(action)?,
+                    KeymapRun::Key(key) => self.pending_key = Some(key),
+                  }
+                },
                 Some(PopUpPayload::NamedFavorite(name, query_lines)) => {
                   self.state.favorites.add_entry(name, query_lines);
                   self.set_focus(Focus::Editor);
@@ -515,6 +634,11 @@ impl App {
         if !event_consumed {
           for i in ComponentImpls::iter() {
             let action = match i {
+              ComponentImpls::Connections => self.components.connections.handle_events(
+                Some(e.clone()),
+                self.last_tick_key_events.clone(),
+                &self.state,
+              )?,
               ComponentImpls::Menu => self.components.menu.handle_events(
                 Some(e.clone()),
                 self.last_tick_key_events.clone(),
@@ -571,27 +695,21 @@ impl App {
             })?;
             self.last_frame_mouse_event = None;
           },
+          Action::FocusConnections => self.set_focus(Focus::Connections),
           Action::FocusMenu => self.set_focus(Focus::Menu),
           Action::FocusEditor => self.set_focus(Focus::Editor),
           Action::FocusData => self.set_focus(Focus::Data),
           Action::FocusHistory => self.set_focus(Focus::History),
           Action::FocusFavorites => self.set_focus(Focus::Favorites),
-          Action::CycleFocusForwards => match self.state.focus {
-            Focus::Menu => self.set_focus(Focus::Editor),
-            Focus::Editor => self.set_focus(Focus::Data),
-            Focus::Data => self.set_focus(Focus::History),
-            Focus::History => self.set_focus(Focus::Favorites),
-            Focus::Favorites => self.set_focus(Focus::Menu),
-            Focus::PopUp => {},
+          Action::CycleFocusForwards => self.set_focus(self.state.focus.cycled(true)),
+          Action::CycleFocusBackwards => self.set_focus(self.state.focus.cycled(false)),
+          Action::Help if self.state.focus != Focus::PopUp => {
+            let focus = self.state.focus;
+            let title = format!("keybindings: {}", focus.panel_title(panel_name(focus)).trim());
+            self.set_popup(Box::new(Keymap::new(title, self.keymap_entries(focus))));
           },
-          Action::CycleFocusBackwards => match self.state.focus {
-            Focus::History => self.set_focus(Focus::Data),
-            Focus::Data => self.set_focus(Focus::Editor),
-            Focus::Editor => self.set_focus(Focus::Menu),
-            Focus::Menu => self.set_focus(Focus::Favorites),
-            Focus::Favorites => self.set_focus(Focus::History),
-            Focus::PopUp => {},
-          },
+          Action::NextScreenMode => self.screen_mode = self.screen_mode.cycled(true),
+          Action::PrevScreenMode => self.screen_mode = self.screen_mode.cycled(false),
           Action::IncreaseSectionSize => {
             self.resize_focused_section(SECTION_RESIZE_STEP);
           },
@@ -760,6 +878,9 @@ impl App {
         if !action_consumed {
           for i in ComponentImpls::iter() {
             let action = match i {
+              ComponentImpls::Connections => {
+                self.components.connections.update(action.clone(), &self.state)?
+              },
               ComponentImpls::Menu => self.components.menu.update(action.clone(), &self.state)?,
               ComponentImpls::Editor => {
                 self.components.editor.update(action.clone(), &self.state)?
@@ -796,32 +917,85 @@ impl App {
     Ok(())
   }
 
-  fn draw_layout(&mut self, f: &mut Frame, action_tx: mpsc::UnboundedSender<Action>) -> Result<()> {
-    let hints_layout = Layout::default()
-      .direction(Direction::Vertical)
-      .constraints(match f.area().width {
-        x if x < 160 => [Constraint::Fill(1), Constraint::Length(2)],
-        _ => [Constraint::Fill(1), Constraint::Length(1)],
-      })
-      .split(f.area());
-    let root_layout = Layout::default()
-      .direction(Direction::Horizontal)
-      .constraints([
-        Constraint::Percentage(self.menu_width_percent),
-        Constraint::Percentage(100 - self.menu_width_percent),
-      ])
-      .split(hints_layout[0]);
-    let right_layout = Layout::default()
-      .direction(Direction::Vertical)
-      .constraints([
-        Constraint::Percentage(self.tabs_height_percent),
-        Constraint::Percentage(100 - self.tabs_height_percent),
-      ])
-      .split(root_layout[1]);
-    let tabs_layout = Layout::default()
-      .direction(Direction::Vertical)
-      .constraints([Constraint::Length(1), Constraint::Fill(1)])
-      .split(right_layout[0]);
+  /// Where each visible panel goes: the lazygit side column (connection, schema, history,
+  /// favorites) on the left, the query editor and results as the main view on the right.
+  fn panel_areas(&self, body: Rect) -> Vec<(Focus, Rect)> {
+    let focus = self.working_focus();
+    if self.screen_mode == ScreenMode::Full {
+      return vec![(focus, body)];
+    }
+    let side_width = match self.screen_mode {
+      ScreenMode::Half if focus.is_side_panel() => self.menu_width_percent.max(50),
+      ScreenMode::Half => 0,
+      _ => self.menu_width_percent,
+    };
+    let [side, main] =
+      Layout::horizontal([Constraint::Percentage(side_width), Constraint::Fill(1)]).areas(body);
+    let weight = |panel: Focus, base: u16| {
+      Constraint::Fill(if panel == self.last_side_focus { base + 3 } else { base })
+    };
+    let [connections, menu, history, favorites] = Layout::vertical([
+      Constraint::Length(3),
+      weight(Focus::Menu, 2),
+      weight(Focus::History, 1),
+      weight(Focus::Favorites, 1),
+    ])
+    .areas(side);
+    let [editor, data] =
+      Layout::vertical([Constraint::Percentage(self.tabs_height_percent), Constraint::Fill(1)])
+        .areas(main);
+    vec![
+      (Focus::Connections, connections),
+      (Focus::Menu, menu),
+      (Focus::History, history),
+      (Focus::Favorites, favorites),
+      (Focus::Editor, editor),
+      (Focus::Data, data),
+    ]
+  }
+
+  fn draw_panel(&mut self, f: &mut Frame, focus: Focus, area: Rect) -> Result<()> {
+    let state = &self.state;
+    match focus {
+      Focus::Connections => self.components.connections.draw(f, area, state),
+      Focus::Menu => self.components.menu.draw(f, area, state),
+      Focus::History => self.components.history.draw(f, area, state),
+      Focus::Favorites => self.components.favorites.draw(f, area, state),
+      Focus::Data => self.components.data.draw(f, area, state),
+      Focus::Editor => {
+        let preview = match state.focus {
+          Focus::History => self.components.history.preview_lines(state),
+          Focus::Favorites => self.components.favorites.preview_lines(state),
+          _ => None,
+        };
+        match preview {
+          Some(lines) => {
+            let block = Block::default()
+              .borders(Borders::ALL)
+              .border_style(Style::new().dim())
+              .title(" preview (enter: run, I: edit) ");
+            let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
+            f.render_widget(Paragraph::new(text).block(block), area);
+            Ok(())
+          },
+          None => self.components.editor.draw(f, area, state),
+        }
+      },
+      Focus::PopUp => Ok(()),
+    }
+  }
+
+  fn draw_layout(
+    &mut self,
+    f: &mut Frame,
+    _action_tx: mpsc::UnboundedSender<Action>,
+  ) -> Result<()> {
+    let [body, hints] = Layout::vertical(match f.area().width {
+      x if x < 160 => [Constraint::Fill(1), Constraint::Length(2)],
+      _ => [Constraint::Fill(1), Constraint::Length(1)],
+    })
+    .areas(f.area());
+    let areas = self.panel_areas(body);
 
     if let Some(event) = &self.last_frame_mouse_event
       && self.popup.is_none()
@@ -829,79 +1003,18 @@ impl App {
       && !matches!(event.kind, MouseEventKind::Down(_))
     {
       let position = Position::new(event.column, event.row);
-      let menu_target = root_layout[0];
-      let tabs_target = tabs_layout[0];
-      let tab_content_target = tabs_layout[1];
-      let data_target = right_layout[1];
-      if menu_target.contains(position) {
-        self.set_focus(Focus::Menu);
-      } else if data_target.contains(position) {
-        self.set_focus(Focus::Data);
-      } else if tab_content_target.contains(position) {
-        self.last_focused_tab();
-      } else if tabs_target.contains(position) {
-        match self.state.focus {
-          Focus::Editor => {
-            if matches!(event.kind, MouseEventKind::Up(_)) {
-              self.set_focus(Focus::History);
-            }
-          },
-          Focus::History => {
-            if matches!(event.kind, MouseEventKind::Up(_)) {
-              self.set_focus(Focus::Favorites);
-            }
-          },
-          Focus::Favorites => {
-            if matches!(event.kind, MouseEventKind::Up(_)) {
-              self.set_focus(Focus::Editor);
-            }
-          },
-          Focus::PopUp => {},
-          _ => {
-            self.state.focus = self.last_focused_tab;
-          },
-        }
-        self.last_frame_mouse_event = None;
+      if let Some((focus, _)) = areas.iter().find(|(_, area)| area.contains(position)) {
+        self.set_focus(*focus);
       }
     }
-    let focus_hint = |action, preferred_hint| {
-      self
-        .config
-        .keybindings
-        .hint_for_action(self.state.focus, action, preferred_hint)
-        .map_or_else(String::new, |hint| format!(" {hint}"))
-    };
-    let tabs = Tabs::new(vec![
-      format!(" 󰤏 query{}", focus_hint(&Action::FocusEditor, "<alt+2>")),
-      format!("   history{}", focus_hint(&Action::FocusHistory, "<alt+4>")),
-      format!("   favorites{}", focus_hint(&Action::FocusFavorites, "<alt+5>")),
-    ])
-    .highlight_style(Style::new().fg(self.state.focus.tab_color()).reversed())
-    .select(self.last_focused_tab.tab_index())
-    .padding(" ", "")
-    .divider(" ");
 
-    let state = &self.state;
-
-    f.render_widget(tabs, tabs_layout[0]);
-    f.render_widget(Clear, tabs_layout[1]);
-
-    match self.last_focused_tab {
-      Focus::Editor => {
-        self.components.editor.draw(f, tabs_layout[1], state).unwrap();
-      },
-      Focus::History => {
-        self.components.history.draw(f, tabs_layout[1], state).unwrap();
-      },
-      Focus::Favorites => {
-        self.components.favorites.draw(f, tabs_layout[1], state).unwrap();
-      },
-      Focus::Menu | Focus::Data | Focus::PopUp => (),
-    };
-
-    self.components.menu.draw(f, root_layout[0], state).unwrap();
-    self.components.data.draw(f, right_layout[1], state).unwrap();
-    self.render_hints(f, hints_layout[1]);
+    for (focus, area) in areas {
+      if !area.is_empty() {
+        f.render_widget(Clear, area);
+        self.draw_panel(f, focus, area)?;
+      }
+    }
+    self.render_hints(f, hints);
 
     if let Some(popup) = &self.popup {
       self.render_popup(f, popup.as_ref());
@@ -911,13 +1024,22 @@ impl App {
 
   fn render_hints(&self, frame: &mut Frame, area: Rect) {
     let block = Block::default().style(Style::default().fg(Color::Blue));
-    let help_text = footer_help_text(&self.config, self.state.focus, self.state.query_task_running);
+    let focus = self.state.focus;
+    let help_text = footer_help_text(
+      &self.config,
+      focus,
+      self.state.query_task_running,
+      &self.panel_key_hints(focus),
+    );
     let paragraph =
       Paragraph::new(Line::from(help_text).centered()).block(block).wrap(Wrap { trim: true });
     frame.render_widget(paragraph, area);
   }
 
   fn render_popup(&self, frame: &mut Frame, popup: &dyn PopUp) {
+    if popup.render(frame, frame.area()) {
+      return;
+    }
     let area = center(frame.area(), Constraint::Percentage(50), Constraint::Percentage(50));
     let block = Block::default()
       .borders(Borders::ALL)
@@ -1033,6 +1155,7 @@ mod tests {
     let (completion, completion_client) = CompletionCoordinator::new();
     App {
       components: Components {
+        connections: Box::new(Connections::new()),
         menu: Box::new(Menu::new()),
         editor: Box::new(Editor::with_completion_channels(completion_client)),
         history: Box::new(History::new()),
@@ -1046,8 +1169,10 @@ mod tests {
       last_frame_mouse_event: None,
       state: app_state_with_focus(focus),
       history_store: None,
-      last_focused_tab: Focus::Editor,
+      last_side_focus: Focus::Menu,
       last_focused_component: focus,
+      screen_mode: ScreenMode::Normal,
+      pending_key: None,
       popup: None,
       completion,
       menu_width_percent: DEFAULT_MENU_WIDTH_PERCENT,
@@ -1058,12 +1183,12 @@ mod tests {
 
   #[test]
   fn schema_search_gets_printable_keys_before_shortcuts() {
-    assert_search_key_routing(Focus::Menu, "queue", '5', Action::FocusFavorites);
+    assert_search_key_routing(Focus::Menu, "queue", '5', Action::FocusEditor);
   }
 
   #[test]
   fn favorites_search_gets_printable_keys_before_shortcuts() {
-    assert_search_key_routing(Focus::Favorites, "query", '1', Action::FocusMenu);
+    assert_search_key_routing(Focus::Favorites, "query", '1', Action::FocusConnections);
   }
 
   fn assert_search_key_routing(focus: Focus, text: &str, switch_key: char, switch: Action) {
@@ -1133,9 +1258,9 @@ mod tests {
       app.toggle_data_fullscreen();
       terminal.draw(|f| app.draw_layout(f, tx.clone()).unwrap()).unwrap();
       let fullscreen = terminal.backend().buffer();
-      // The menu retains 10 columns, and tabs retain 4 of the 40 main rows.
+      // The side column retains 10 columns, and the editor retains 4 of the 40 main rows.
       for (x, y, symbol) in
-        [(10, 1, "┌"), (99, 3, "┘"), (10, 4, "┌"), (99, 4, "┐"), (10, 39, "└"), (99, 39, "┘")]
+        [(10, 0, "┌"), (99, 3, "┘"), (10, 4, "┌"), (99, 4, "┐"), (10, 39, "└"), (99, 39, "┘")]
       {
         assert_eq!(fullscreen.cell(Position::new(x, y)).unwrap().symbol(), symbol);
       }
@@ -1188,10 +1313,10 @@ mod tests {
     ) -> (u16, u16) {
       terminal.draw(|f| app.draw_layout(f, tx.clone()).unwrap()).unwrap();
       let buf = terminal.backend().buffer();
-      let right_start = (0u16..100)
-        .find(|&x| buf.cell(Position::new(x, 1)).unwrap().symbol() == "┌")
-        .expect("tab content block top border not found");
-      let data_top = (2u16..42)
+      let right_start = (1u16..100)
+        .find(|&x| buf.cell(Position::new(x, 0)).unwrap().symbol() == "┌")
+        .expect("editor block top border not found");
+      let data_top = (1u16..42)
         .find(|&y| buf.cell(Position::new(right_start, y)).unwrap().symbol() == "┌")
         .expect("data block top border not found");
       (right_start, data_top)
@@ -1210,10 +1335,14 @@ mod tests {
     app.resize_focused_section(SECTION_RESIZE_STEP);
     assert_eq!(markers(&mut app, &mut terminal, &tx), (40, 18));
 
-    for focus in [Focus::Editor, Focus::History, Focus::Favorites] {
+    app.set_focus(Focus::Editor);
+    app.resize_focused_section(SECTION_RESIZE_STEP);
+    assert_eq!(markers(&mut app, &mut terminal, &tx), (40, 20));
+    app.resize_focused_section(-SECTION_RESIZE_STEP);
+    for focus in [Focus::History, Focus::Favorites, Focus::Connections] {
       app.set_focus(focus);
       app.resize_focused_section(SECTION_RESIZE_STEP);
-      assert_eq!(markers(&mut app, &mut terminal, &tx), (40, 20));
+      assert_eq!(markers(&mut app, &mut terminal, &tx), (45, 18));
       app.resize_focused_section(-SECTION_RESIZE_STEP);
     }
 
@@ -1245,14 +1374,21 @@ mod tests {
     let config: Config = toml::from_str(default_config_contents()).unwrap();
 
     assert_eq!(
-      footer_help_text(&config, Focus::Editor, false),
-      "[<alt + enter>|<f5>] execute query [<alt + e>|<f6>] external editor [<ctrl + f>|<alt + f>] save query to favorites"
+      footer_help_text(&config, Focus::Editor, false, &[]),
+      "execute: <alt+enter>/<f5> | external editor: <f6>/<alt+e> | keybindings: <f1>"
     );
-    assert_eq!(footer_help_text(&config, Focus::Editor, true), "[<alt + q>] abort ");
+    assert_eq!(
+      footer_help_text(&config, Focus::Editor, true, &[]),
+      "abort: <alt+q> | keybindings: <f1>"
+    );
+    assert_eq!(
+      footer_help_text(&config, Focus::Menu, false, &[crate::components::hint('y', "copy name")]),
+      "copy name: y | keybindings: ?/<f1>"
+    );
   }
 
   #[test]
-  fn footer_uses_configured_action_hints_and_keeps_component_hints_static() {
+  fn footer_uses_configured_action_hints() {
     let config: Config = toml::from_str(
       r#"
         [keybindings.Editor]
@@ -1269,9 +1405,53 @@ mod tests {
     .unwrap();
 
     assert_eq!(
-      footer_help_text(&config, Focus::Editor, false),
-      "[<alt + enter>|x] execute query [<f2>] external editor [<ctrl + f>|<alt + f>] save query to favorites"
+      footer_help_text(&config, Focus::Editor, false, &[]),
+      "execute: <alt+enter>/x | external editor: <f2>"
     );
-    assert_eq!(footer_help_text(&config, Focus::Editor, true), "[z] abort ");
+    assert_eq!(footer_help_text(&config, Focus::Editor, true, &[]), "abort: z");
+  }
+
+  #[test]
+  fn keymap_lists_panel_keys_then_configured_actions_once() {
+    let mut app = test_app(Focus::Menu);
+    app.config = toml::from_str(default_config_contents()).unwrap();
+    let entries = app.keymap_entries(Focus::Menu);
+    assert_eq!(entries[0].label, "open / preview rows");
+    let schema = entries.iter().filter(|e| e.label == "go to schema panel").collect::<Vec<_>>();
+    assert_eq!(schema.len(), 1);
+    assert_eq!(schema[0].keys, "2 <alt+2> <ctrl+k>");
+  }
+
+  #[test]
+  fn number_keys_and_cycling_follow_lazygit_panel_order() {
+    let mut app = test_app(Focus::Menu);
+    app.config = toml::from_str(default_config_contents()).unwrap();
+    for (key, focus) in
+      [('1', Action::FocusConnections), ('4', Action::FocusFavorites), ('6', Action::FocusData)]
+    {
+      assert_eq!(
+        app.keybinding_action(KeyEvent::from(crossterm::event::KeyCode::Char(key))),
+        Some(&focus)
+      );
+    }
+    let mut focus = Focus::Connections;
+    let mut seen = vec![];
+    for _ in 0..6 {
+      seen.push(focus);
+      focus = focus.cycled(true);
+    }
+    assert_eq!(seen, Focus::PANELS);
+    assert_eq!(Focus::Connections.cycled(false), Focus::Data);
+  }
+
+  #[test]
+  fn full_screen_mode_draws_only_the_focused_panel() {
+    let mut app = test_app(Focus::History);
+    let body = Rect::new(0, 0, 100, 40);
+    assert_eq!(app.panel_areas(body).len(), 6);
+    app.screen_mode = app.screen_mode.cycled(true).cycled(true);
+    assert_eq!(app.panel_areas(body), vec![(Focus::History, body)]);
+    app.screen_mode = app.screen_mode.cycled(true);
+    assert_eq!(app.screen_mode, ScreenMode::Normal);
   }
 }

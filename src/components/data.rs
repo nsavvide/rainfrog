@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-  Frame,
+  Frame, KeyHint, hint,
   scroll_table::{COLUMN_SPACING, ScrollDirection, ScrollTable, SelectionMode},
 };
 use crate::{
@@ -469,6 +469,29 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
 }
 
 impl Component for Data<'_> {
+  fn key_hints(&self) -> Vec<KeyHint> {
+    use crossterm::event::KeyCode;
+    vec![
+      KeyHint::new(KeyCode::Enter, "select row / cell"),
+      hint('y', "copy selection"),
+      hint('/', "search"),
+      hint('F', "fullscreen"),
+      hint('P', "export csv"),
+      hint('Y', "copy all rows"),
+      hint('v', "select cell"),
+      hint('V', "select row"),
+      hint('n', "next match"),
+      hint('N', "previous match"),
+      hint('w', "next column"),
+      hint('b', "previous column"),
+      hint('0', "first column"),
+      hint('$', "last column"),
+      hint('g', "top"),
+      hint('G', "bottom"),
+      KeyHint::new(KeyCode::Esc, "clear selection and search"),
+    ]
+  }
+
   fn register_action_handler(&mut self, tx: UnboundedSender<Action>) -> Result<()> {
     self.command_tx = Some(tx);
     Ok(())
@@ -696,11 +719,7 @@ impl Component for Data<'_> {
 
   fn draw(&mut self, f: &mut Frame<'_>, area: Rect, app_state: &AppState) -> Result<()> {
     let focused = app_state.focus == Focus::Data;
-    let focus_hint = self
-      .config
-      .keybindings
-      .hint_for_action(app_state.focus, &Action::FocusData, "<alt+3>")
-      .map_or_else(String::new, |hint| format!(" {hint}"));
+    let focus_hint = Focus::Data.panel_number().map_or_else(String::new, |n| format!("[{n}] "));
 
     let mut block = Block::default().borders(Borders::ALL).border_style(if focused {
       Style::new().green()
@@ -724,7 +743,7 @@ impl Component for Data<'_> {
       let row = &rows[y];
       let title_string = match self.scrollable.get_selection_mode() {
         Some(SelectionMode::Row) => {
-          format!(" 󰆼 results{focus_hint} (row {} of {})", y.saturating_add(1), rows.len())
+          format!(" {focus_hint}󰆼 results (row {} of {})", y.saturating_add(1), rows.len())
         },
         Some(SelectionMode::Cell) => {
           let cell = row
@@ -732,22 +751,22 @@ impl Component for Data<'_> {
             .map(|c| Self::preview_text(c, TITLE_CELL_PREVIEW_MAX_CHARS))
             .unwrap_or_default();
           format!(
-            " 󰆼 results{focus_hint} (row {} of {}) - {} ",
+            " {focus_hint}󰆼 results (row {} of {}) - {} ",
             y.saturating_add(1),
             rows.len(),
             cell
           )
         },
         Some(SelectionMode::Copied) => {
-          format!(" 󰆼 results{focus_hint} ({} rows) - copied! ", rows.len())
+          format!(" {focus_hint}󰆼 results ({} rows) - copied! ", rows.len())
         },
-        _ => format!(" 󰆼 results{focus_hint} ({} rows)", rows.len()),
+        _ => format!(" {focus_hint}󰆼 results ({} rows)", rows.len()),
       };
       block = block.title(title_string + &self.search_title());
     } else {
       let title_string = match self.scrollable.get_selection_mode() {
-        Some(SelectionMode::Copied) => format!(" 󰆼 results{focus_hint} - copied! "),
-        _ => format!(" 󰆼 results{focus_hint}"),
+        Some(SelectionMode::Copied) => format!(" {focus_hint}󰆼 results - copied! "),
+        _ => format!(" {focus_hint}󰆼 results"),
       };
       block = block.title(title_string);
     }

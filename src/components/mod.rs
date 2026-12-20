@@ -13,6 +13,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 pub enum ComponentImpls {
+  Connections,
   Menu,
   Editor,
   History,
@@ -20,6 +21,7 @@ pub enum ComponentImpls {
   Favorites,
 }
 
+pub mod connections;
 pub mod data;
 pub mod editor;
 pub mod favorites;
@@ -31,6 +33,7 @@ pub mod scroll_table;
 pub(crate) fn app_state_with_focus(focus: crate::focus::Focus) -> AppState {
   AppState {
     driver: crate::cli::Driver::Postgres,
+    connection_name: String::new(),
     focus,
     history: Vec::new(),
     favorites: favorites::FavoriteEntries::empty_for_test(),
@@ -38,6 +41,31 @@ pub(crate) fn app_state_with_focus(focus: crate::focus::Focus) -> AppState {
     last_query_end: None,
     query_task_running: false,
   }
+}
+
+/// A key a panel handles itself, listed in the `?` keybindings menu and the footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyHint {
+  pub key: KeyEvent,
+  pub label: &'static str,
+}
+
+impl KeyHint {
+  pub fn new(code: KeyCode, label: &'static str) -> Self {
+    let modifiers = match code {
+      KeyCode::Char(c) if c.is_uppercase() => KeyModifiers::SHIFT,
+      _ => KeyModifiers::NONE,
+    };
+    Self { key: KeyEvent::new(code, modifiers), label }
+  }
+
+  pub fn with_modifiers(code: KeyCode, modifiers: KeyModifiers, label: &'static str) -> Self {
+    Self { key: KeyEvent::new(code, modifiers), label }
+  }
+}
+
+pub(crate) fn hint(c: char, label: &'static str) -> KeyHint {
+  KeyHint::new(KeyCode::Char(c), label)
 }
 
 fn is_printable_key(key: KeyEvent) -> bool {
@@ -83,6 +111,16 @@ pub trait Component {
   /// * `Result<()>` - An Ok result or an error.
   fn init(&mut self, area: Rect) -> Result<()> {
     Ok(())
+  }
+  /// Keys this panel handles itself, most useful first. The footer shows the first few.
+  fn key_hints(&self) -> Vec<KeyHint> {
+    Vec::new()
+  }
+  /// Lines to show in the main view while this side panel is focused, like lazygit's
+  /// main view showing the selected item.
+  #[allow(unused_variables)]
+  fn preview_lines(&self, app_state: &AppState) -> Option<Vec<String>> {
+    None
   }
   /// Give text input priority over configured shortcuts while a prompt is focused.
   fn captures_key(&self, _key: KeyEvent) -> bool {

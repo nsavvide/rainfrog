@@ -8,7 +8,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{Component, Frame};
+use super::{Component, Frame, KeyHint};
 use crate::{
   action::Action,
   app::AppState,
@@ -507,6 +507,18 @@ impl Editor<'_> {
 }
 
 impl Component for Editor<'_> {
+  fn key_hints(&self) -> Vec<KeyHint> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    vec![
+      KeyHint::with_modifiers(KeyCode::Char('f'), KeyModifiers::CONTROL, "save to favorites"),
+      KeyHint::new(KeyCode::Char('/'), "search (normal mode)"),
+      KeyHint::new(KeyCode::Char('n'), "next match"),
+      KeyHint::new(KeyCode::Char('N'), "previous match"),
+      KeyHint::new(KeyCode::Char('i'), "insert mode"),
+      KeyHint::new(KeyCode::Char('v'), "visual mode"),
+    ]
+  }
+
   fn captures_key(&self, key: KeyEvent) -> bool {
     self.search_draft.is_some() && Self::is_search_input(&Input::from(key))
   }
@@ -671,6 +683,7 @@ impl Component for Editor<'_> {
       .mode
       .block()
       .border_style(if focused { Style::new().green() } else { Style::new().dim() })
+      .title(Focus::Editor.panel_title("query"))
       .title(Line::from(duration_string).right_aligned());
     let mut inner = block.inner(area);
     f.render_widget(block, area);

@@ -5,7 +5,7 @@ use ratatui::{prelude::*, widgets::*};
 use symbols::scrollbar;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Component, Frame, is_printable_key};
+use super::{Component, Frame, KeyHint, hint, is_printable_key};
 use crate::{
   action::{Action, MenuItemKind, MenuPreview, MenuTarget},
   app::AppState,
@@ -93,7 +93,7 @@ impl Menu {
   fn draw_loading_skeleton(&self, f: &mut Frame<'_>, area: Rect, focused: bool, focus_hint: &str) {
     let border_style = if focused { Style::default().fg(Color::Green) } else { Style::new().dim() };
     let block = Block::default()
-      .title(format!(" 󰦄  loading...{focus_hint} (schema) "))
+      .title(format!(" {focus_hint}󰦄  loading... (schema) "))
       .borders(Borders::ALL)
       .border_style(border_style)
       .padding(Padding { left: 0, right: 1, top: 0, bottom: 0 });
@@ -381,6 +381,25 @@ impl Default for Menu {
 }
 
 impl Component for Menu {
+  fn key_hints(&self) -> Vec<KeyHint> {
+    vec![
+      KeyHint::new(KeyCode::Enter, "open / preview rows"),
+      hint('c', "columns"),
+      hint('o', "constraints"),
+      hint('i', "indexes"),
+      hint('d', "definition"),
+      hint('/', "search"),
+      hint('p', "rls policies"),
+      KeyHint::new(KeyCode::Backspace, "back to schema list"),
+      hint('y', "copy name"),
+      hint('R', "refresh"),
+      hint('j', "down"),
+      hint('k', "up"),
+      hint('g', "top"),
+      hint('G', "bottom"),
+    ]
+  }
+
   fn captures_key(&self, key: KeyEvent) -> bool {
     !self.loading && self.search_focused && is_printable_key(key)
   }
@@ -444,25 +463,26 @@ impl Component for Menu {
                 self.search = Some("".to_owned())
               }
             },
-            KeyCode::Char('l') => self.change_focus(MenuFocus::Tables),
-            KeyCode::Char('h') => self.change_focus(MenuFocus::Schema),
             KeyCode::Char('j') => self.scroll_down(),
             KeyCode::Char('k') => self.scroll_up(),
             KeyCode::Char('g') => self.scroll_top(),
             KeyCode::Char('G') => self.scroll_bottom(),
             KeyCode::Char('R') => self.command_tx.as_ref().unwrap().send(Action::LoadMenu)?,
             KeyCode::Char('y') => self.copy_focused_name()?,
-            KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') | KeyCode::Char('4') => {
+            KeyCode::Char('c' | 'o' | 'i' | 'p' | 'd') => {
               if let Some(item) = self.selected_item()
                 && let Some((schema, _)) = self.table_map.get_index(self.schema_index)
               {
                 let preview = match (key.code, item.kind.clone()) {
-                  (KeyCode::Char('1'), MenuItemKind::Table)
-                  | (KeyCode::Char('1'), MenuItemKind::View { .. }) => Some(MenuPreview::Columns),
-                  (KeyCode::Char('2'), MenuItemKind::View { .. }) => Some(MenuPreview::Definition),
-                  (KeyCode::Char('2'), MenuItemKind::Table) => Some(MenuPreview::Constraints),
-                  (KeyCode::Char('3'), MenuItemKind::Table) => Some(MenuPreview::Indexes),
-                  (KeyCode::Char('4'), MenuItemKind::Table) => Some(MenuPreview::Policies),
+                  (KeyCode::Char('c'), MenuItemKind::Table | MenuItemKind::View { .. }) => {
+                    Some(MenuPreview::Columns)
+                  },
+                  (KeyCode::Char('d'), MenuItemKind::View { .. } | MenuItemKind::Function) => {
+                    Some(MenuPreview::Definition)
+                  },
+                  (KeyCode::Char('o'), MenuItemKind::Table) => Some(MenuPreview::Constraints),
+                  (KeyCode::Char('i'), MenuItemKind::Table) => Some(MenuPreview::Indexes),
+                  (KeyCode::Char('p'), MenuItemKind::Table) => Some(MenuPreview::Policies),
                   _ => None,
                 };
                 if let Some(preview) = preview {
@@ -535,11 +555,7 @@ impl Component for Menu {
 
   fn draw(&mut self, f: &mut Frame<'_>, area: Rect, app_state: &AppState) -> Result<()> {
     let focused = app_state.focus == Focus::Menu;
-    let focus_hint = self
-      .config
-      .keybindings
-      .hint_for_action(app_state.focus, &Action::FocusMenu, "<alt+1>")
-      .map_or_else(String::new, |hint| format!(" {hint}"));
+    let focus_hint = Focus::Menu.panel_number().map_or_else(String::new, |n| format!("[{n}] "));
     if self.loading {
       self.draw_loading_skeleton(f, area, focused, &focus_hint);
       return Ok(());
@@ -583,7 +599,7 @@ impl Component for Menu {
       match i {
         x if x == self.schema_index => {
           let block = Block::default()
-            .title(format!(" 󰦄  {schema_label}{focus_hint} (schema) "))
+            .title(format!(" {focus_hint}󰦄  {schema_label} (schema) "))
             .borders(Borders::ALL)
             .border_style(if focused && self.menu_focus == MenuFocus::Schema {
               Style::default().fg(Color::Green)
@@ -632,22 +648,22 @@ impl Component for Menu {
                       Line::from(if app_state.query_task_running {
                         " ├[...] columns"
                       } else {
-                        " ├[1] columns"
+                        " ├[c] columns"
                       }),
                       Line::from(if app_state.query_task_running {
                         " ├[...] constraints"
                       } else {
-                        " ├[2] constraints"
+                        " ├[o] constraints"
                       }),
                       Line::from(if app_state.query_task_running {
                         " ├[...] indexes"
                       } else {
-                        " ├[3] indexes"
+                        " ├[i] indexes"
                       }),
                       Line::from(if app_state.query_task_running {
                         " └[...] rls policies"
                       } else {
-                        " └[4] rls policies"
+                        " └[p] rls policies"
                       }),
                     ])),
                     MenuItemKind::View { .. } => ListItem::new(Text::from(vec![
@@ -665,7 +681,7 @@ impl Component for Menu {
                       Line::from(if app_state.query_task_running {
                         " └[...] schema definition"
                       } else {
-                        " └[2] schema definition"
+                        " └[d] schema definition"
                       }),
                     ])),
                     MenuItemKind::Function => ListItem::new(Text::from(vec![
@@ -762,33 +778,6 @@ mod tests {
   }
 
   #[test]
-  fn loading_skeleton_uses_configured_focus_hint() {
-    let mut menu = Menu::new();
-    let config: Config = toml::from_str(
-      r#"
-        [keybindings.Menu]
-        "<Alt-1>" = ""
-        "<Ctrl-h>" = "FocusMenu"
-      "#,
-    )
-    .unwrap();
-    menu.register_config_handler(config).unwrap();
-    let backend = ratatui::backend::TestBackend::new(40, 12);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-
-    terminal
-      .draw(|frame| {
-        menu.draw(frame, frame.area(), &app_state_with_focus(Focus::Menu)).unwrap();
-      })
-      .unwrap();
-
-    let rendered: String =
-      terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
-    assert!(rendered.contains("<ctrl+h>"));
-    assert!(!rendered.contains("<alt+1>"));
-  }
-
-  #[test]
   fn failed_refresh_hides_skeleton_and_preserves_existing_menu() {
     let mut menu = Menu::new();
     menu.set_table_list(Some(Ok(Rows {
@@ -821,7 +810,7 @@ mod tests {
     menu.register_action_handler(tx).unwrap();
     menu.set_table_list(None);
 
-    for code in [KeyCode::Down, KeyCode::Char('/'), KeyCode::Enter, KeyCode::Char('1')] {
+    for code in [KeyCode::Down, KeyCode::Char('/'), KeyCode::Enter, KeyCode::Char('c')] {
       menu
         .handle_key_events(
           KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),

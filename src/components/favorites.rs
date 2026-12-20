@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{prelude::*, symbols::scrollbar, widgets::*};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Component, Frame, is_printable_key};
+use super::{Component, Frame, KeyHint, hint, is_printable_key};
 use crate::{action::Action, app::AppState, config::Config, focus::Focus};
 
 #[derive(Default)]
@@ -179,6 +179,28 @@ impl Favorites {
 }
 
 impl Component for Favorites {
+  fn key_hints(&self) -> Vec<KeyHint> {
+    vec![
+      KeyHint::new(KeyCode::Enter, "run query"),
+      hint('I', "edit query"),
+      hint('y', "copy query"),
+      hint('/', "search"),
+      hint('D', "delete"),
+      hint('j', "down"),
+      hint('k', "up"),
+      hint('g', "top"),
+      hint('G', "bottom"),
+    ]
+  }
+
+  fn preview_lines(&self, app_state: &AppState) -> Option<Vec<String>> {
+    let filtered = app_state.favorites.filter(self.search.clone());
+    let entry = filtered.get(self.list_state.selected()?)?;
+    let mut lines = vec![format!("-- {}", entry.name), String::new()];
+    lines.extend(entry.query_lines.iter().cloned());
+    Some(lines)
+  }
+
   fn captures_key(&self, key: KeyEvent) -> bool {
     self.search_focused && is_printable_key(key)
   }
@@ -276,14 +298,14 @@ impl Component for Favorites {
         }
       },
       KeyCode::Char('G') => self.list_state.select(Some(filtered.len().saturating_sub(1))),
-      KeyCode::Char('I') => {
+      KeyCode::Char('I') | KeyCode::Enter => {
         if let Some(entry) = current_selected.and_then(|i| filtered.get(i)) {
-          self
-            .command_tx
-            .as_ref()
-            .unwrap()
-            .send(Action::QueryToEditor(entry.query_lines.clone()))?;
-          self.command_tx.as_ref().unwrap().send(Action::FocusEditor)?;
+          let tx = self.command_tx.as_ref().unwrap();
+          tx.send(Action::QueryToEditor(entry.query_lines.clone()))?;
+          tx.send(Action::FocusEditor)?;
+          if key.code == KeyCode::Enter {
+            tx.send(Action::SubmitEditorQuery)?;
+          }
         }
       },
       _ => {},
@@ -308,11 +330,10 @@ impl Component for Favorites {
 
   fn draw(&mut self, f: &mut Frame<'_>, area: Rect, app_state: &AppState) -> Result<()> {
     let focused = app_state.focus == Focus::Favorites;
-    let block = Block::default().borders(Borders::ALL).border_style(if focused {
-      Style::new().green()
-    } else {
-      Style::new().dim()
-    });
+    let block = Block::default()
+      .borders(Borders::ALL)
+      .border_style(if focused { Style::new().green() } else { Style::new().dim() })
+      .title(Focus::Favorites.panel_title("favorites"));
 
     let scrollbar_margin = area.inner(Margin { vertical: 1, horizontal: 0 });
 
@@ -329,37 +350,21 @@ impl Component for Favorites {
       _ => {},
     };
 
-    let item_lines = filtered_items.into_iter().enumerate().map(|(i, h)| {
+    let item_lines = filtered_items
+      .into_iter()
+      .enumerate()
+      .map(|(i, h)| {
         let selected = self.list_state.selected() == Some(i);
-        let color = if selected && focused { Color::Blue } else { Color::default() };
-        let max_lines = 1_usize.max(area.height.saturating_sub(6) as usize);
-        let mut lines = h
-          .query_lines[0..max_lines.min(h.query_lines.len())]
-          .iter()
-          .map(|s| Line::from(s.clone()).style(Style::default().fg(color)))
-          .collect::<Vec<Line>>();
-        if h.query_lines.len() > max_lines {
-          lines.push(Line::from(format!("... and {} more lines", h.query_lines.len().saturating_sub(max_lines))).style(Style::default().fg(color)));
-        }
-        lines.insert(
-          0,
-          Line::from(format!("{}{}", if self.copied && selected { " copied! - " } else { "" }, h.name))
-            .style(if focused { Color::Yellow } else { Color::default() }),
-        );
-        lines.push(
-          Line::from("----------------------------------------------------------------------------------------------------------------------------------------------------------------")
-            .style(Style::default().fg(color)),
-        );
-        ListItem::new(Text::from_iter(lines))
+        let prefix = if self.copied && selected { "copied! " } else { "" };
+        ListItem::new(Line::from(format!("{prefix}{}", h.name)))
       })
       .collect::<Vec<ListItem>>();
 
-    let list = List::default()
-      .items(item_lines)
-      .block(block)
-      .highlight_style(Style::default().bold())
-      .highlight_symbol(if self.copied { "  " } else { " > " })
-      .highlight_spacing(HighlightSpacing::Always);
+    let list = List::default().items(item_lines).block(block).highlight_style(if focused {
+      Style::new().bg(Color::Blue).fg(Color::Black)
+    } else {
+      Style::new().bold()
+    });
 
     // create a space for the search if present
     let mut constraints = vec![Constraint::Percentage(100)];

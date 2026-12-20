@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{prelude::*, symbols::scrollbar, widgets::*};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{Component, Frame};
+use super::{Component, Frame, KeyHint, hint};
 use crate::{action::Action, app::AppState, config::Config, focus::Focus};
 
 #[derive(Default)]
@@ -44,6 +44,27 @@ impl History {
 }
 
 impl Component for History {
+  fn key_hints(&self) -> Vec<KeyHint> {
+    vec![
+      KeyHint::new(KeyCode::Enter, "run query"),
+      hint('I', "edit query"),
+      hint('y', "copy query"),
+      hint('D', "clear history"),
+      hint('j', "down"),
+      hint('k', "up"),
+      hint('g', "top"),
+      hint('G', "bottom"),
+    ]
+  }
+
+  fn preview_lines(&self, app_state: &AppState) -> Option<Vec<String>> {
+    let entry = app_state.history.get(self.list_state.selected()?)?;
+    let mut lines =
+      vec![format!("-- {}", entry.timestamp.format("%Y-%m-%d %H:%M:%S")), String::new()];
+    lines.extend(entry.query_lines.iter().cloned());
+    Some(lines)
+  }
+
   fn register_action_handler(&mut self, tx: UnboundedSender<Action>) -> Result<()> {
     self.command_tx = Some(tx);
     Ok(())
@@ -153,35 +174,28 @@ impl Component for History {
     let block = Block::default()
       .borders(Borders::ALL)
       .border_style(if focused { Style::new().green() } else { Style::new().dim() })
+      .title(Focus::History.panel_title("history"))
       .title(Line::from(duration_string).right_aligned());
     let scrollbar_margin = area.inner(Margin { vertical: 1, horizontal: 0 });
 
+    // one line per entry, like a lazygit side list: the full query shows in the main view
     let items = app_state
       .history
       .iter()
       .enumerate()
       .map(|(i, h)| {
         let selected = self.list_state.selected() == Some(i);
-        let color = if selected && focused { Color::Blue } else { Color::default() };
-        let max_lines = 1_usize.max(area.height.saturating_sub(6) as usize);
-        let mut lines = h
-          .query_lines[0..max_lines.min(h.query_lines.len())]
-          .iter()
-          .map(|s| Line::from(s.clone()).style(Style::default().fg(color)))
-          .collect::<Vec<Line>>();
-        if h.query_lines.len() > max_lines {
-          lines.push(Line::from(format!("... and {} more lines", h.query_lines.len().saturating_sub(max_lines))).style(Style::default().fg(color)));
-        }
-        lines.insert(
-          0,
-          Line::from(format!("{}{}", if self.copied && selected { " copied! - " } else { "" }, h.timestamp.format("%Y-%m-%d %H:%M:%S")))
-            .style(if focused { Color::Yellow } else { Color::default() }),
-        );
-        lines.push(
-          Line::from("----------------------------------------------------------------------------------------------------------------------------------------------------------------")
-            .style(Style::default().fg(color)),
-        );
-        ListItem::new(Text::from_iter(lines))
+        let time = h.timestamp.format("%H:%M:%S").to_string();
+        let first_line =
+          h.query_lines.iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+        let more = if h.query_lines.len() > 1 { " …" } else { "" };
+        ListItem::new(Line::from(vec![
+          Span::styled(
+            if self.copied && selected { "copied! ".to_owned() } else { format!("{time} ") },
+            Style::new().fg(if focused { Color::Yellow } else { Color::DarkGray }),
+          ),
+          Span::raw(format!("{first_line}{more}")),
+        ]))
       })
       .collect::<Vec<ListItem>>();
 
@@ -195,12 +209,11 @@ impl Component for History {
       _ => {},
     };
 
-    let list = List::default()
-      .items(items)
-      .block(block)
-      .highlight_style(Style::default().bold())
-      .highlight_symbol(if self.copied { "  " } else { " > " })
-      .highlight_spacing(HighlightSpacing::Always);
+    let list = List::default().items(items).block(block).highlight_style(if focused {
+      Style::new().bg(Color::Blue).fg(Color::Black)
+    } else {
+      Style::new().bold()
+    });
 
     f.render_stateful_widget(list, area, &mut self.list_state);
     let vertical_scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
