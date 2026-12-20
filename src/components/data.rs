@@ -72,6 +72,7 @@ pub struct Data<'a> {
   search: Option<String>,
   search_matches: Vec<(usize, usize)>,
   search_index: Option<usize>,
+  column_before_loading: Option<(Vec<String>, usize)>,
 }
 
 fn error_text(error: &eyre::Report) -> String {
@@ -94,6 +95,33 @@ impl Data<'_> {
       search: None,
       search_matches: Vec::new(),
       search_index: None,
+      column_before_loading: None,
+    }
+  }
+
+  /// Sorting, filtering and paging keys, which only apply to rows that know their source.
+  fn browse_action(&self, input: &Input, app_state: &AppState) -> Option<Action> {
+    if input.ctrl || input.alt || app_state.browse.is_none() {
+      return None;
+    }
+    let DataState::HasResults(rows) = &self.data_state else {
+      return None;
+    };
+    let (x, y) = self.scrollable.get_cell_offsets();
+    let column = rows.headers.get(x).map(|h| h.name.clone());
+    let value = rows.rows.get(y).and_then(|r| r.get(x));
+    match input.key {
+      Key::Char('s') => column.map(Action::BrowseSort),
+      Key::Char(c @ ('=' | '!')) => Some(Action::BrowseAddFilter(crate::browse::equals_clause(
+        app_state.driver,
+        &column?,
+        value?,
+        c == '!',
+      ))),
+      Key::Char('f') => Some(Action::RequestBrowseFilter),
+      Key::Char('X') => Some(Action::BrowseClear),
+      Key::Char(c @ (']' | '[')) => Some(Action::BrowsePage(c == ']', rows.rows.len())),
+      _ => None,
     }
   }
 
@@ -417,6 +445,13 @@ impl Data<'_> {
 
 impl<'a> SettableDataTable<'a> for Data<'a> {
   fn set_data_state(&mut self, data: Option<Result<Rows>>, statement_type: Option<Statement>) {
+    // a re-sorted or re-filtered result keeps the cursor on the same column
+    let previous_column = match (self.column_before_loading.take(), &data) {
+      (Some((headers, column)), Some(Ok(new))) if headers == header_to_vec(&new.headers) => {
+        Some(column)
+      },
+      _ => None,
+    };
     self.explain_width = 0;
     self.explain_height = 0;
     self.explain_max_x_offset = 0;
@@ -447,6 +482,9 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
             DataState::Explain(Text::from_iter(rows.rows.iter().map(|r| r.join(" "))));
         } else {
           self.rebuild_table(&rows);
+          if let Some(column) = previous_column {
+            self.scrollable.select_cell(column, 0);
+          }
           self.data_state = DataState::HasResults(rows);
         }
       },
@@ -460,6 +498,10 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
   }
 
   fn set_loading(&mut self) {
+    if let DataState::HasResults(rows) = &self.data_state {
+      self.column_before_loading =
+        Some((header_to_vec(&rows.headers), self.scrollable.get_cell_offsets().0));
+    }
     self.data_state = DataState::Loading;
   }
 
@@ -473,8 +515,15 @@ impl Component for Data<'_> {
     use crossterm::event::KeyCode;
     vec![
       KeyHint::new(KeyCode::Enter, "select row / cell"),
+      hint('s', "sort by column (asc/desc/off)"),
+      hint('f', "filter (where clause)"),
+      hint('=', "filter by cell value"),
       hint('y', "copy selection"),
       hint('/', "search"),
+      hint('!', "exclude cell value"),
+      hint('X', "clear filter and sort"),
+      hint(']', "next page"),
+      hint('[', "previous page"),
       hint('F', "fullscreen"),
       hint('P', "export csv"),
       hint('Y', "copy all rows"),
@@ -548,6 +597,10 @@ impl Component for Data<'_> {
         Key::Enter => self.commit_search(),
         _ => {},
       }
+      return Ok(None);
+    }
+    if let Some(action) = self.browse_action(&input, app_state) {
+      self.command_tx.clone().unwrap().send(action)?;
       return Ok(None);
     }
     match input {
@@ -762,7 +815,13 @@ impl Component for Data<'_> {
         },
         _ => format!(" {focus_hint}󰆼 results ({} rows)", rows.len()),
       };
-      block = block.title(title_string + &self.search_title());
+      let browse = app_state
+        .browse
+        .as_ref()
+        .map(|b| b.describe(rows.len()))
+        .filter(|d| !d.is_empty())
+        .map_or_else(String::new, |d| format!(" · {d} "));
+      block = block.title(title_string + &browse + &self.search_title());
     } else {
       let title_string = match self.scrollable.get_selection_mode() {
         Some(SelectionMode::Copied) => format!(" {focus_hint}󰆼 results - copied! "),
@@ -991,6 +1050,28 @@ impl TableForYank {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn requery_with_the_same_columns_keeps_the_cursor_column() {
+    let rows = |n: &str| Rows {
+      headers: ["a", "b", "c"]
+        .map(|h| Header { name: h.into(), type_name: "text".into() })
+        .to_vec(),
+      rows: vec![vec![n.into(), "x".into(), "y".into()], vec!["z".into(), "x".into(), "y".into()]],
+      rows_affected: None,
+    };
+    let mut data = Data::new();
+    data.set_data_state(Some(Ok(rows("1"))), None);
+    data.scrollable.select_cell(2, 0);
+    data.set_loading();
+    data.set_data_state(Some(Ok(rows("2"))), None);
+    assert_eq!(data.scrollable.get_cell_offsets().0, 2);
+    data.set_loading();
+    data.set_data_state(Some(Err(eyre::eyre!("boom"))), None);
+    data.set_loading();
+    data.set_data_state(Some(Ok(rows("3"))), None);
+    assert_eq!(data.scrollable.get_cell_offsets().0, 0, "an error in between starts over");
+  }
   use crate::components::app_state_with_focus;
   use crate::database::Header;
 

@@ -12,6 +12,7 @@ pub mod confirm_yank;
 pub mod exporting;
 pub mod keymap;
 pub mod name_favorite;
+pub mod text_input;
 
 // since popups are meant to overlay the entire app and capture
 // all input, we have a payload representing when a popup is exited
@@ -29,6 +30,7 @@ pub enum PopUpPayload {
   ConfirmYank(bool),
   NamedFavorite(String, Vec<String>),
   RunKeymap(keymap::KeymapRun),
+  TextInput(text_input::InputPurpose, String),
 }
 
 pub trait PopUp {

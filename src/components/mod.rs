@@ -34,6 +34,7 @@ pub(crate) fn app_state_with_focus(focus: crate::focus::Focus) -> AppState {
   AppState {
     driver: crate::cli::Driver::Postgres,
     connection_name: String::new(),
+    browse: None,
     focus,
     history: Vec::new(),
     favorites: favorites::FavoriteEntries::empty_for_test(),

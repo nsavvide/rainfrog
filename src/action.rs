@@ -90,6 +90,11 @@ pub enum Action {
   PrevScreenMode,
   LoadMenu,
   LoadMenuDetail(MenuTarget, ObjectDetail),
+  BrowseSort(String),
+  BrowseAddFilter(String),
+  BrowseClear,
+  BrowsePage(bool, usize), // (forwards, rows on the current page)
+  RequestBrowseFilter,
   CopyData(String),
   RequestExportData(i64),
   ExportData(ExportFormat),

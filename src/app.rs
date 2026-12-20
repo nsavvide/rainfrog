@@ -16,6 +16,7 @@ use tokio::sync::mpsc::{self};
 
 use crate::{
   action::{Action, ExportFormat, MenuItemKind, MenuPreview, MenuTarget, ObjectDetail},
+  browse::Browse,
   cli::{Cli, Driver},
   completion::{CompletionCoordinator, CompletionDatabaseEvent},
   components::{
@@ -42,6 +43,7 @@ use crate::{
     exporting::Exporting,
     keymap::{Keymap, KeymapEntry, KeymapRun},
     name_favorite::NameFavorite,
+    text_input::{InputPurpose, TextInput},
   },
   tui,
   ui::center,
@@ -95,6 +97,8 @@ enum BackgroundJob {
 pub struct AppState {
   pub driver: Driver,
   pub connection_name: String,
+  /// Where the rows on screen came from, while they can still be sorted and filtered.
+  pub browse: Option<Browse>,
   pub focus: Focus,
   pub history: Vec<HistoryEntry>,
   pub favorites: FavoriteEntries,
@@ -264,6 +268,7 @@ impl App {
       state: AppState {
         driver: Driver::Postgres,
         connection_name: String::new(),
+        browse: None,
         focus,
         history: history_entries,
         last_query_start: None,
@@ -620,6 +625,13 @@ impl App {
                 Some(PopUpPayload::Cancel) => {
                   self.last_focused_component();
                 },
+                Some(PopUpPayload::TextInput(InputPurpose::BrowseFilter, filter)) => {
+                  self.last_focused_component();
+                  if let Some(browse) = &mut self.state.browse {
+                    browse.set_filter(Some(filter));
+                    action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
+                  }
+                },
                 Some(PopUpPayload::RunKeymap(run)) => {
                   self.last_focused_component();
                   match run {
@@ -775,6 +787,15 @@ impl App {
             if query_string.is_empty() {
               break 'query_action;
             }
+            if self.state.browse.as_ref().is_none_or(|b| b.sql != query_string) {
+              // a query from the editor or history: its rows can be sorted and filtered
+              // only when it is a select
+              let is_select = matches!(
+                database::get_execution_type(query_string.clone(), true, driver),
+                Ok((_, Some(Statement::Query(_))))
+              );
+              self.state.browse = is_select.then(|| Browse::query(driver, &query_string));
+            }
             self.add_to_history(query_lines.clone()).await;
             if *bypass && !confirmed {
               log::warn!("Bypassing parser");
@@ -829,6 +850,46 @@ impl App {
               Err(e) => self.components.menu.set_detail(target.clone(), *detail, Err(e)),
             }
           },
+          Action::BrowseSort(_)
+          | Action::BrowseAddFilter(_)
+          | Action::BrowseClear
+          | Action::BrowsePage(..)
+            if self.state.browse.is_some() && !self.state.query_task_running =>
+          {
+            let browse = self.state.browse.as_mut().unwrap();
+            let changed = match &action {
+              Action::BrowseSort(column) => {
+                browse.toggle_sort(column);
+                true
+              },
+              Action::BrowseAddFilter(clause) => {
+                browse.add_filter(clause.clone());
+                true
+              },
+              Action::BrowseClear => {
+                browse.order = None;
+                browse.set_filter(None);
+                true
+              },
+              Action::BrowsePage(forwards, rows) => browse.turn_page(*forwards, *rows),
+              _ => false,
+            };
+            if changed {
+              action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
+            }
+          },
+          Action::RequestBrowseFilter
+            if self.state.browse.is_some() && !self.state.query_task_running =>
+          {
+            let filter =
+              self.state.browse.as_ref().and_then(|b| b.filter.clone()).unwrap_or_default();
+            self.set_popup(Box::new(TextInput::new(
+              InputPurpose::BrowseFilter,
+              "filter (sql where clause)",
+              "enter: apply · empty clears · esc: cancel",
+              filter,
+            )));
+          },
           Action::MenuPreview(preview_type, target) => {
             // DDL statements such as mysql's `show create table` are not all parseable
             let bypass_parser =
@@ -838,7 +899,15 @@ impl App {
                 MenuItemKind::Function => {
                   "select 'Row preview is not available for functions' as message".to_owned()
                 },
-                _ => database.preview_rows_query(target.schema.as_str(), target.name.as_str()),
+                MenuItemKind::Table | MenuItemKind::View { .. } => {
+                  let browse = Browse::table(driver, &target.schema, &target.name);
+                  let sql = browse.sql.clone();
+                  self.state.browse = Some(browse);
+                  sql
+                },
+                MenuItemKind::Sequence => {
+                  database.preview_rows_query(target.schema.as_str(), target.name.as_str())
+                },
               },
               MenuPreview::Columns => {
                 database.preview_columns_query(target.schema.as_str(), target.name.as_str())

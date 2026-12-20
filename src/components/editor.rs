@@ -480,6 +480,24 @@ impl Editor<'_> {
           sender.send(Action::Quit)?;
         }
       },
+      // lazygit panel keys work from normal mode too: vim here gives digits other than 0
+      // no meaning
+      Input { key: Key::Char(c @ ('1'..='6' | '?')), ctrl: false, alt: false, .. }
+        if matches!(self.vim_state.mode, Mode::Normal)
+          && self.vim_state.pending == Input::default() =>
+      {
+        if let Some(sender) = &self.command_tx {
+          sender.send(match c {
+            '?' => Action::Help,
+            '1' => Action::FocusConnections,
+            '2' => Action::FocusMenu,
+            '3' => Action::FocusHistory,
+            '4' => Action::FocusFavorites,
+            '5' => Action::FocusEditor,
+            _ => Action::FocusData,
+          })?;
+        }
+      },
       Input { key: Key::Char('q'), .. } if matches!(self.vim_state.mode, Mode::Normal) => {
         if let Some(sender) = &self.command_tx {
           sender.send(Action::AbortQuery)?;
