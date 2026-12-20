@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{self};
 
 use crate::{
   action::{Action, ExportFormat, MenuItemKind, MenuPreview, MenuTarget, ObjectDetail},
-  browse::Browse,
+  browse::{Browse, TableKeys},
   cli::{Cli, Driver},
   completion::{CompletionCoordinator, CompletionDatabaseEvent},
   components::{
@@ -92,6 +92,7 @@ impl ScreenMode {
 /// A query running beside the user's own, whose rows feed a panel instead of the results.
 enum BackgroundJob {
   MenuDetail(MenuTarget, ObjectDetail),
+  BrowseKeys(String, String),
 }
 
 pub struct AppState {
@@ -136,6 +137,8 @@ pub struct App {
   tabs_height_percent: u16,
   data_fullscreen_restore: Option<(u16, u16)>,
   background_jobs: Vec<(BackgroundJob, tokio::task::JoinHandle<Result<Rows>>)>,
+  // browses left by following a foreign key, newest last
+  browse_back: Vec<Browse>,
 }
 
 fn footer_action_hints(keybindings: &KeyBindings, focus: Focus, action: &Action) -> Vec<String> {
@@ -287,6 +290,7 @@ impl App {
       tabs_height_percent: DEFAULT_TABS_HEIGHT_PERCENT,
       data_fullscreen_restore: None,
       background_jobs: Vec::new(),
+      browse_back: Vec::new(),
     })
   }
 
@@ -423,8 +427,36 @@ impl App {
         BackgroundJob::MenuDetail(target, detail) => {
           self.components.menu.set_detail(target, detail, rows);
         },
+        BackgroundJob::BrowseKeys(schema, name) => {
+          if let Some(browse) = &mut self.state.browse
+            && browse.table_name() == Some((&schema, &name))
+          {
+            // without keys the table still browses, it just cannot be followed or edited
+            browse.keys = Some(rows.map(|r| TableKeys::from_rows(&r)).unwrap_or_default());
+          }
+        },
       }
     }
+  }
+
+  /// Shows `browse` in the results pane and loads its table's keys in the background.
+  fn open_browse(
+    &mut self,
+    browse: Browse,
+    database: &dyn Database,
+    action_tx: &mpsc::UnboundedSender<Action>,
+  ) -> Result<()> {
+    if let Some((schema, name)) = browse.table_name() {
+      let query = database.table_keys_query(schema, name);
+      let job = BackgroundJob::BrowseKeys(schema.to_owned(), name.to_owned());
+      match database.start_background_query(query) {
+        Ok(handle) => self.background_jobs.push((job, handle)),
+        Err(e) => log::error!("failed to load table keys: {e}"),
+      }
+    }
+    action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
+    self.state.browse = Some(browse);
+    Ok(())
   }
 
   fn resize_focused_section(&mut self, delta: i16) {
@@ -878,6 +910,37 @@ impl App {
               action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
             }
           },
+          Action::BrowseFollow(key, values) if !self.state.query_task_running => {
+            let value_of = |column: &str| {
+              key.columns.iter().position(|c| c == column).and_then(|i| values.get(i).cloned())
+            };
+            if let Some(next) = Browse::across(driver, key, value_of) {
+              self.browse_back.extend(self.state.browse.take());
+              self.open_browse(next, database.as_ref(), &action_tx)?;
+            }
+          },
+          Action::BrowseChooseReference(choices) => {
+            let entries = choices
+              .iter()
+              .map(|(key, values)| KeymapEntry {
+                keys: String::new(),
+                label: format!(
+                  "{} where {} = {}",
+                  key.describe(),
+                  key.other_columns.join(", "),
+                  values.join(", ")
+                ),
+                run: KeymapRun::Action(Action::BrowseFollow(key.clone(), values.clone())),
+              })
+              .collect();
+            self.set_popup(Box::new(Keymap::new("rows referencing this one".into(), entries)));
+          },
+          Action::BrowseBack if !self.state.query_task_running => {
+            if let Some(previous) = self.browse_back.pop() {
+              action_tx.send(Action::Query(vec![previous.sql.clone()], false, false))?;
+              self.state.browse = Some(previous);
+            }
+          },
           Action::RequestBrowseFilter
             if self.state.browse.is_some() && !self.state.query_task_running =>
           {
@@ -902,8 +965,11 @@ impl App {
                 MenuItemKind::Table | MenuItemKind::View { .. } => {
                   let browse = Browse::table(driver, &target.schema, &target.name);
                   let sql = browse.sql.clone();
-                  self.state.browse = Some(browse);
-                  sql
+                  action_tx.send(Action::QueryToEditor(vec![sql.clone()]))?;
+                  action_tx.send(Action::FocusEditor)?;
+                  action_tx.send(Action::FocusMenu)?;
+                  self.open_browse(browse, database.as_ref(), &action_tx)?;
+                  continue;
                 },
                 MenuItemKind::Sequence => {
                   database.preview_rows_query(target.schema.as_str(), target.name.as_str())
@@ -1292,6 +1358,7 @@ mod tests {
       tabs_height_percent: DEFAULT_TABS_HEIGHT_PERCENT,
       data_fullscreen_restore: None,
       background_jobs: Vec::new(),
+      browse_back: Vec::new(),
     }
   }
 

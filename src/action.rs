@@ -95,6 +95,9 @@ pub enum Action {
   BrowseClear,
   BrowsePage(bool, usize), // (forwards, rows on the current page)
   RequestBrowseFilter,
+  BrowseFollow(crate::browse::ForeignKey, Vec<String>), // (key, values of its columns here)
+  BrowseChooseReference(Vec<(crate::browse::ForeignKey, Vec<String>)>),
+  BrowseBack,
   CopyData(String),
   RequestExportData(i64),
   ExportData(ExportFormat),

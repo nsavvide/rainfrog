@@ -387,6 +387,17 @@ impl Database for OracleDriver {
     }
   }
 
+  fn table_keys_query(&self, schema: &str, table: &str) -> String {
+    let (schema, table) = (super::lit(schema), super::lit(table));
+    format!(
+      "select 'pk', null, cc.column_name, null, null, null from all_constraints c join all_cons_columns cc on cc.owner = c.owner and cc.constraint_name = c.constraint_name where c.owner = '{schema}' and c.table_name = '{table}' and c.constraint_type = 'P'
+union all
+select 'fk', c.constraint_name, cc.column_name, rc.owner, rc.table_name, rcc.column_name from all_constraints c join all_cons_columns cc on cc.owner = c.owner and cc.constraint_name = c.constraint_name join all_constraints rc on rc.owner = c.r_owner and rc.constraint_name = c.r_constraint_name join all_cons_columns rcc on rcc.owner = rc.owner and rcc.constraint_name = rc.constraint_name and rcc.position = cc.position where c.owner = '{schema}' and c.table_name = '{table}' and c.constraint_type = 'R'
+union all
+select 'ref', c.constraint_name, rcc.column_name, c.owner, c.table_name, cc.column_name from all_constraints c join all_cons_columns cc on cc.owner = c.owner and cc.constraint_name = c.constraint_name join all_constraints rc on rc.owner = c.r_owner and rc.constraint_name = c.r_constraint_name join all_cons_columns rcc on rcc.owner = rc.owner and rcc.constraint_name = rc.constraint_name and rcc.position = cc.position where c.constraint_type = 'R' and rc.owner = '{schema}' and rc.table_name = '{table}'"
+    )
+  }
+
   fn table_ddl_query(&self, schema: &str, table: &str) -> String {
     format!(
       "select dbms_metadata.get_ddl('TABLE', '{}', '{}') as ddl from dual",

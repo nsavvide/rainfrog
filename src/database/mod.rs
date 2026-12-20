@@ -162,6 +162,11 @@ pub trait Database {
   /// Returns a query listing one kind of child of a table or view as `(name, detail)` rows.
   fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String;
 
+  /// Returns a query for a table's keys as `(kind, constraint, column, other_schema,
+  /// other_table, other_column)` rows. Kind is `pk` for primary key columns, `fk` for this
+  /// table's foreign keys and `ref` for other tables' foreign keys pointing at this one.
+  fn table_keys_query(&self, schema: &str, table: &str) -> String;
+
   /// Returns a query whose single cell is the DDL of a table.
   fn table_ddl_query(&self, schema: &str, table: &str) -> String;
 

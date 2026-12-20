@@ -1,7 +1,9 @@
 //! Where the rows in the results pane came from, so they can be sorted, filtered and paged
 //! without the user rewriting the query: DBeaver's data grid, driven by keys.
 
-use crate::cli::Driver;
+use serde::{Deserialize, Serialize};
+
+use crate::{cli::Driver, database::Rows};
 
 pub const PAGE_SIZE: usize = 100;
 
@@ -23,7 +25,80 @@ pub struct Browse {
   pub page: usize,
   /// The statement last sent for this browse. A query that differs came from elsewhere.
   pub sql: String,
+  /// Keys of a browsed table, once loaded in the background.
+  pub keys: Option<TableKeys>,
   driver: Driver,
+}
+
+/// A foreign key seen from one table. For an outgoing key `columns` are this table's and
+/// `other_*` the referenced table's; for an incoming one `columns` are this table's
+/// referenced columns and `other_*` the table that points here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+  pub name: String,
+  pub columns: Vec<String>,
+  pub other_schema: String,
+  pub other_table: String,
+  pub other_columns: Vec<String>,
+}
+
+impl ForeignKey {
+  pub fn describe(&self) -> String {
+    format!("{}({})", self.other_table, self.other_columns.join(", "))
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableKeys {
+  pub primary: Vec<String>,
+  pub outgoing: Vec<ForeignKey>,
+  pub incoming: Vec<ForeignKey>,
+}
+
+impl TableKeys {
+  /// Reads the rows of `Database::table_keys_query`.
+  pub fn from_rows(rows: &Rows) -> Self {
+    let mut keys = TableKeys::default();
+    // oracle returns '' as NULL
+    let cell = |row: &Vec<String>, i: usize| {
+      row.get(i).filter(|v| v.as_str() != "NULL").cloned().unwrap_or_default()
+    };
+    for row in &rows.rows {
+      let (kind, name, column) = (cell(row, 0), cell(row, 1), cell(row, 2));
+      let (schema, table, other_column) = (cell(row, 3), cell(row, 4), cell(row, 5));
+      let list = match kind.as_str() {
+        "pk" => {
+          keys.primary.push(column);
+          continue;
+        },
+        "fk" => &mut keys.outgoing,
+        "ref" => &mut keys.incoming,
+        _ => continue,
+      };
+      match list.iter_mut().find(|k| k.name == name && k.other_table == table) {
+        Some(key) => {
+          key.columns.push(column);
+          key.other_columns.push(other_column);
+        },
+        None => list.push(ForeignKey {
+          name,
+          columns: vec![column],
+          other_schema: schema,
+          other_table: table,
+          other_columns: vec![other_column],
+        }),
+      }
+    }
+    keys
+  }
+
+  pub fn outgoing_for(&self, column: &str) -> Option<&ForeignKey> {
+    self.outgoing.iter().find(|k| k.columns.iter().any(|c| c == column))
+  }
+
+  pub fn incoming_for(&self, column: &str) -> Vec<&ForeignKey> {
+    self.incoming.iter().filter(|k| k.columns.iter().any(|c| c == column)).collect()
+  }
 }
 
 pub fn quote_ident(driver: Driver, ident: &str) -> String {
@@ -57,10 +132,36 @@ impl Browse {
       order: None,
       page: 0,
       sql: String::new(),
+      keys: None,
       driver,
     };
     browse.rebuild();
     browse
+  }
+
+  /// The rows of `key.other_table` that match `row` through `key`: the referenced row for an
+  /// outgoing key, the referencing rows for an incoming one.
+  pub fn across(
+    driver: Driver,
+    key: &ForeignKey,
+    value_of: impl Fn(&str) -> Option<String>,
+  ) -> Option<Self> {
+    let mut browse = Self::table(driver, &key.other_schema, &key.other_table);
+    let clauses = key
+      .columns
+      .iter()
+      .zip(&key.other_columns)
+      .map(|(here, there)| Some(equals_clause(driver, there, &value_of(here)?, false)))
+      .collect::<Option<Vec<_>>>()?;
+    browse.set_filter(Some(clauses.join(" and ")));
+    Some(browse)
+  }
+
+  pub fn table_name(&self) -> Option<(&str, &str)> {
+    match &self.source {
+      BrowseSource::Table { schema, name } => Some((schema, name)),
+      BrowseSource::Query(_) => None,
+    }
   }
 
   pub fn query(driver: Driver, sql: &str) -> Self {
@@ -70,6 +171,7 @@ impl Browse {
       order: None,
       page: 0,
       sql: String::new(),
+      keys: None,
       driver,
     };
     browse.rebuild_if_wrapped();
@@ -187,6 +289,44 @@ impl Browse {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn keys() -> TableKeys {
+    let rows = [
+      ["pk", "", "id", "", "", ""],
+      ["fk", "robot_fk", "robot_id", "public", "robot", "id"],
+      ["fk", "pair_fk", "a", "public", "pair", "x"],
+      ["fk", "pair_fk", "b", "public", "pair", "y"],
+      ["ref", "log_fk", "id", "audit", "log", "part_id"],
+    ];
+    TableKeys::from_rows(&Rows {
+      headers: vec![],
+      rows: rows.iter().map(|r| r.iter().map(|c| c.to_string()).collect()).collect(),
+      rows_affected: None,
+    })
+  }
+
+  #[test]
+  fn keys_group_composite_foreign_keys() {
+    let keys = keys();
+    assert_eq!(keys.primary, ["id"]);
+    assert_eq!(keys.outgoing_for("b").unwrap().other_columns, ["x", "y"]);
+    assert_eq!(keys.incoming_for("id")[0].describe(), "log(part_id)");
+    assert!(keys.outgoing_for("id").is_none());
+  }
+
+  #[test]
+  fn following_a_key_filters_the_other_table_on_every_key_column() {
+    let keys = keys();
+    let value = |c: &str| Some(if c == "a" { "1".to_owned() } else { "it's".to_owned() });
+    let browse = Browse::across(Driver::Postgres, keys.outgoing_for("a").unwrap(), value).unwrap();
+    assert_eq!(
+      browse.sql,
+      r#"select * from "public"."pair" where "x" = '1' and "y" = 'it''s' limit 100 offset 0"#
+    );
+    let incoming = keys.incoming_for("id")[0];
+    let browse = Browse::across(Driver::Postgres, incoming, |_| Some("NULL".into())).unwrap();
+    assert!(browse.sql.contains(r#"from "audit"."log" where "part_id" is null"#));
+  }
 
   #[test]
   fn table_browse_sorts_filters_and_pages() {

@@ -383,6 +383,17 @@ impl Database for MySqlDriver {
     }
   }
 
+  fn table_keys_query(&self, schema: &str, table: &str) -> String {
+    let (schema, table) = (super::lit(schema), super::lit(table));
+    format!(
+      "select 'pk', '', column_name, '', '', '' from information_schema.key_column_usage where table_schema = '{schema}' and table_name = '{table}' and constraint_name = 'PRIMARY'
+union all
+select 'fk', constraint_name, column_name, referenced_table_schema, referenced_table_name, referenced_column_name from information_schema.key_column_usage where table_schema = '{schema}' and table_name = '{table}' and referenced_table_name is not null
+union all
+select 'ref', constraint_name, referenced_column_name, table_schema, table_name, column_name from information_schema.key_column_usage where referenced_table_schema = '{schema}' and referenced_table_name = '{table}'"
+    )
+  }
+
   fn table_ddl_query(&self, schema: &str, table: &str) -> String {
     format!("show create table `{}`.`{}`", schema.replace('`', "``"), table.replace('`', "``"))
   }

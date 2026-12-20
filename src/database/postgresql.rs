@@ -408,6 +408,31 @@ impl Database for PostgresDriver {
     }
   }
 
+  fn table_keys_query(&self, schema: &str, table: &str) -> String {
+    let oid = format!(
+      "(select c.oid from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = '{}' and c.relname = '{}')",
+      super::lit(schema),
+      super::lit(table)
+    );
+    format!(
+      "select 'pk', '', a.attname::text, '', '', '' from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey) where i.indrelid = {oid} and i.indisprimary
+union all
+select 'fk', c.conname::text, a.attname::text, rn.nspname::text, rc.relname::text, ra.attname::text
+from pg_constraint c cross join lateral unnest(c.conkey, c.confkey) as k(col, refcol)
+join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.col
+join pg_class rc on rc.oid = c.confrelid join pg_namespace rn on rn.oid = rc.relnamespace
+join pg_attribute ra on ra.attrelid = c.confrelid and ra.attnum = k.refcol
+where c.conrelid = {oid} and c.contype = 'f'
+union all
+select 'ref', c.conname::text, ra.attname::text, n.nspname::text, cl.relname::text, a.attname::text
+from pg_constraint c cross join lateral unnest(c.conkey, c.confkey) as k(col, refcol)
+join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.col
+join pg_attribute ra on ra.attrelid = c.confrelid and ra.attnum = k.refcol
+join pg_class cl on cl.oid = c.conrelid join pg_namespace n on n.oid = cl.relnamespace
+where c.confrelid = {oid} and c.contype = 'f'"
+    )
+  }
+
   fn table_ddl_query(&self, schema: &str, table: &str) -> String {
     let (schema, table) = (super::lit(schema), super::lit(table));
     format!(

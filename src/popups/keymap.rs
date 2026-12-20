@@ -113,7 +113,8 @@ impl PopUp for Keymap {
         ]))
       })
       .collect();
-    let width = (key_width as u16 + 40).clamp(30, area.width);
+    let label_width = visible.iter().map(|e| e.label.chars().count()).max().unwrap_or(0);
+    let width = (key_width as u16 + label_width as u16 + 6).clamp(40, area.width);
     let height = (items.len() as u16 + 3).clamp(5, area.height);
     let popup = Rect {
       x: area.x + area.width.saturating_sub(width) / 2,

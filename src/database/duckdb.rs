@@ -168,6 +168,17 @@ impl Database for DuckDbDriver {
     }
   }
 
+  fn table_keys_query(&self, schema: &str, table: &str) -> String {
+    let (schema, table) = (super::lit(schema), super::lit(table));
+    format!(
+      "select 'pk', '', unnest(constraint_column_names), '', '', '' from duckdb_constraints() where schema_name = '{schema}' and table_name = '{table}' and constraint_type = 'PRIMARY KEY'
+union all
+select 'fk', constraint_index::varchar, unnest(constraint_column_names), schema_name, referenced_table, unnest(referenced_column_names) from duckdb_constraints() where schema_name = '{schema}' and table_name = '{table}' and constraint_type = 'FOREIGN KEY'
+union all
+select 'ref', table_name || constraint_index::varchar, unnest(referenced_column_names), schema_name, table_name, unnest(constraint_column_names) from duckdb_constraints() where constraint_type = 'FOREIGN KEY' and referenced_table = '{table}'"
+    )
+  }
+
   fn table_ddl_query(&self, schema: &str, table: &str) -> String {
     format!(
       "select sql from duckdb_tables() where schema_name = '{}' and table_name = '{}'",

@@ -294,6 +294,19 @@ impl Database for SqliteDriver {
     }
   }
 
+  fn table_keys_query(&self, _schema: &str, table: &str) -> String {
+    let table = super::lit(table);
+    // ponytail: a foreign key that names no column (`references t`) points at the primary key;
+    // those come back without a referenced column and are skipped.
+    format!(
+      "select 'pk', '', name, '', '', '' from pragma_table_info('{table}') where pk > 0
+union all
+select 'fk', 'fk' || id, \"from\", '', \"table\", \"to\" from pragma_foreign_key_list('{table}') where \"to\" is not null
+union all
+select 'ref', m.name || '.fk' || f.id, f.\"to\", '', m.name, f.\"from\" from sqlite_master m join pragma_foreign_key_list(m.name) f where m.type = 'table' and f.\"table\" = '{table}' and f.\"to\" is not null"
+    )
+  }
+
   fn table_ddl_query(&self, _schema: &str, table: &str) -> String {
     format!(
       "select group_concat(sql || ';', char(10) || char(10)) as ddl from sqlite_master where tbl_name = '{}' and sql is not null",

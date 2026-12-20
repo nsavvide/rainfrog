@@ -121,6 +121,33 @@ impl Data<'_> {
       Key::Char('f') => Some(Action::RequestBrowseFilter),
       Key::Char('X') => Some(Action::BrowseClear),
       Key::Char(c @ (']' | '[')) => Some(Action::BrowsePage(c == ']', rows.rows.len())),
+      Key::Char('<') => Some(Action::BrowseBack),
+      Key::Char('>') => {
+        let keys = app_state.browse.as_ref()?.keys.as_ref()?;
+        let column = column?;
+        let row = rows.rows.get(y)?;
+        let values_for = |columns: &[String]| -> Option<Vec<String>> {
+          columns
+            .iter()
+            .map(|c| {
+              rows.headers.iter().position(|h| &h.name == c).and_then(|i| row.get(i)).cloned()
+            })
+            .collect()
+        };
+        if let Some(key) = keys.outgoing_for(&column) {
+          return Some(Action::BrowseFollow(key.clone(), values_for(&key.columns)?));
+        }
+        let choices: Vec<_> = keys
+          .incoming_for(&column)
+          .into_iter()
+          .filter_map(|key| Some((key.clone(), values_for(&key.columns)?)))
+          .collect();
+        match choices.len() {
+          0 => None,
+          1 => Some(Action::BrowseFollow(choices[0].0.clone(), choices[0].1.clone())),
+          _ => Some(Action::BrowseChooseReference(choices)),
+        }
+      },
       _ => None,
     }
   }
@@ -522,6 +549,8 @@ impl Component for Data<'_> {
       hint('/', "search"),
       hint('!', "exclude cell value"),
       hint('X', "clear filter and sort"),
+      hint('>', "follow foreign key / referencing rows"),
+      hint('<', "back"),
       hint(']', "next page"),
       hint('[', "previous page"),
       hint('F', "fullscreen"),
@@ -791,7 +820,7 @@ impl Component for Data<'_> {
       });
     }
 
-    if let DataState::HasResults(Rows { rows, .. }) = &self.data_state {
+    if let DataState::HasResults(Rows { rows, headers, .. }) = &self.data_state {
       let (x, y) = self.scrollable.get_cell_offsets();
       let row = &rows[y];
       let title_string = match self.scrollable.get_selection_mode() {
@@ -815,12 +844,24 @@ impl Component for Data<'_> {
         },
         _ => format!(" {focus_hint}󰆼 results ({} rows)", rows.len()),
       };
+      let column = headers.get(x).map(|h| h.name.as_str()).unwrap_or_default();
+      let key_hint = app_state.browse.as_ref().and_then(|b| b.keys.as_ref()).and_then(|keys| {
+        if let Some(key) = keys.outgoing_for(column) {
+          return Some(format!("→ {} (>)", key.describe()));
+        }
+        let incoming = keys.incoming_for(column);
+        (!incoming.is_empty()).then(|| format!("← {} referencing (>)", incoming.len()))
+      });
       let browse = app_state
         .browse
         .as_ref()
         .map(|b| b.describe(rows.len()))
+        .into_iter()
+        .chain(key_hint)
         .filter(|d| !d.is_empty())
-        .map_or_else(String::new, |d| format!(" · {d} "));
+        .collect::<Vec<_>>()
+        .join(" · ");
+      let browse = if browse.is_empty() { browse } else { format!(" · {browse} ") };
       block = block.title(title_string + &browse + &self.search_title());
     } else {
       let title_string = match self.scrollable.get_selection_mode() {
