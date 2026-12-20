@@ -125,6 +125,8 @@ pub struct App {
   pub config: Config,
   pub components: Components<'static>,
   pub should_quit: bool,
+  /// A saved connection to reopen the app on once this run ends.
+  pub switch_to: Option<String>,
   pub last_tick_key_events: Vec<KeyEvent>,
   pub last_frame_mouse_event: Option<MouseEvent>,
   pub state: AppState,
@@ -268,6 +270,7 @@ impl App {
         favorites: Box::new(favorites),
       },
       should_quit: false,
+      switch_to: None,
       mouse_mode_override,
       config,
       last_tick_key_events: Vec::new(),
@@ -509,7 +512,8 @@ impl App {
     }
   }
 
-  pub async fn run(&mut self, driver: Driver, args: Cli) -> Result<()> {
+  /// Runs until quit; returns the saved connection to reopen on, if the user switched.
+  pub async fn run(&mut self, driver: Driver, args: Cli) -> Result<Option<String>> {
     self.state.driver = driver;
     let mut database: Box<dyn Database> = match driver {
       Driver::Postgres => Box::new(database::PostgresDriver::new()),
@@ -783,6 +787,10 @@ impl App {
             self.last_tick_key_events.drain(..);
           },
           Action::Quit => self.should_quit = true,
+          Action::SwitchConnection(name) => {
+            self.switch_to = Some(name.clone());
+            self.should_quit = true;
+          },
           Action::Resize(w, h) => {
             tui.resize(Rect::new(0, 0, *w, *h))?;
             tui.draw(|f| {
@@ -1136,7 +1144,7 @@ impl App {
       }
     }
     tui.exit()?;
-    Ok(())
+    Ok(self.switch_to.take())
   }
 
   /// Where each visible panel goes: the lazygit side column (connection, schema, history,
@@ -1157,7 +1165,8 @@ impl App {
       Constraint::Fill(if panel == self.last_side_focus { base + 3 } else { base })
     };
     let [connections, menu, history, favorites] = Layout::vertical([
-      Constraint::Length(3),
+      // the saved connections, up to six
+      Constraint::Length(self.config.db.len().clamp(1, 6) as u16 + 2),
       weight(Focus::Menu, 2),
       weight(Focus::History, 1),
       weight(Focus::Favorites, 1),
@@ -1385,6 +1394,7 @@ mod tests {
         favorites: Box::new(Favorites::new()),
       },
       should_quit: false,
+      switch_to: None,
       mouse_mode_override: None,
       config: Config::default(),
       last_tick_key_events: Vec::new(),

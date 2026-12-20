@@ -31,7 +31,8 @@ use clap::Parser;
 use cli::{Cli, CliCommand, Driver, extract_driver_from_url, prompt_for_database_selection};
 use color_eyre::eyre::Result;
 use config::{
-  Config, ConnectionString, default_config_contents, existing_config_path, preferred_config_path,
+  Config, ConnectionString, DatabaseConnection, default_config_contents, existing_config_path,
+  preferred_config_path,
 };
 use dotenvy::dotenv;
 use keyring::get_password;
@@ -42,11 +43,33 @@ use crate::{
   utils::{initialize_logging, initialize_panic_handler, session_id},
 };
 
-async fn run_app(mut args: Cli, config: Config, driver: Driver) -> Result<()> {
+async fn run_app(mut args: Cli, config: Config, mut driver: Driver) -> Result<()> {
   let mouse_mode = args.mouse_mode.take();
-  let mut app = App::new(mouse_mode, config).await?;
-  app.run(driver, args).await?;
-  Ok(())
+  loop {
+    let mut app = App::new(mouse_mode, config.clone()).await?;
+    let Some(name) = app.run(driver, args.clone()).await? else {
+      return Ok(());
+    };
+    // switching starts a fresh app on the saved connection, outside the TUI so a missing
+    // password can still be typed in
+    let conn = config.db[&name].clone();
+    driver = conn.driver;
+    args.connection_url = Some(connection_url(&mut args, conn, &name)?);
+    args.connection_name = Some(name);
+  }
+}
+
+fn connection_url(args: &mut Cli, conn: DatabaseConnection, name: &str) -> Result<String> {
+  if !args.enable_cleartext_plugin {
+    args.enable_cleartext_plugin = conn.enable_cleartext_plugin.unwrap_or(false);
+  }
+  match conn.connection {
+    ConnectionString::Raw { connection_string } => Ok(connection_string),
+    ConnectionString::Structured { details } => {
+      let password = get_password(name, &details.username, args.reenter_password)?;
+      details.connection_string(conn.driver, password)
+    },
+  }
 }
 
 fn supports_ssl_required(driver: Driver) -> bool {
@@ -93,18 +116,8 @@ fn resolve_driver(args: &mut Cli, config: &Config) -> Result<Driver> {
     (None, false) => Ok(match prompt_for_database_selection(config)? {
       Some((conn, name)) => {
         args.connection_name = Some(name.clone());
-        if !args.enable_cleartext_plugin {
-          args.enable_cleartext_plugin = conn.enable_cleartext_plugin.unwrap_or(false);
-        }
-        let url = match conn.connection {
-          ConnectionString::Raw { connection_string } => Ok(connection_string),
-          ConnectionString::Structured { details } => {
-            let password = get_password(&name, &details.username, args.reenter_password)?;
-            details.connection_string(conn.driver, password)
-          },
-        }?;
-
-        (conn.driver, Some(url))
+        let driver = conn.driver;
+        (driver, Some(connection_url(args, conn, &name)?))
       },
       None => (prompt_for_driver()?, None),
     }),

@@ -98,6 +98,7 @@ pub enum Action {
   BrowseFollow(crate::browse::ForeignKey, Vec<String>), // (key, values of its columns here)
   BrowseChooseReference(Vec<(crate::browse::ForeignKey, Vec<String>)>),
   BrowseBack,
+  SwitchConnection(String),
   RequestCellEdit(String, String), // (column, current value)
   StageCellEdit(String),
   RequestApplyEdits(Vec<String>),
