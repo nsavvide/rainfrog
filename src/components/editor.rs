@@ -20,7 +20,7 @@ use crate::{
     replacement_starts_inside_open_identifier_quote,
   },
   config::Config,
-  database::get_keywords,
+  database::{get_dialect, get_keywords},
   focus::Focus,
   tui::Event,
   vim::{Mode, Transition, Vim},
@@ -101,7 +101,7 @@ pub struct Editor<'a> {
   cursor_style: Style,
   search_draft: Option<String>,
   last_search: Option<Regex>,
-  search_message: Option<&'static str>,
+  search_message: Option<String>,
   last_query_duration: Option<chrono::Duration>,
   completion: CompletionMenuState,
   completion_viewport: ViewportState,
@@ -109,6 +109,26 @@ pub struct Editor<'a> {
   completion_response_rx: UnboundedReceiver<CompletionUiEvent>,
   suppress_next_completion_request: bool,
   pending_request_snapshot: Option<(u64, String, CursorPosition)>,
+  /// Every query tab; the open one is moved out into `textarea` and leaves an empty one here.
+  tabs: Vec<TextArea<'a>>,
+  tab: usize,
+}
+
+fn new_textarea<'a>(lines: Vec<String>) -> TextArea<'a> {
+  let mut textarea = TextArea::from(lines);
+  textarea.set_search_pattern(keyword_regex()).unwrap();
+  textarea
+}
+
+/// Pretty-prints every statement, or says why it cannot.
+pub fn format_sql(text: &str, driver: crate::cli::Driver) -> Result<String, String> {
+  // ponytail: sqlparser drops comments, so commented queries are left alone
+  if text.contains("--") || text.contains("/*") {
+    return Err("format leaves queries with comments alone, it would drop them".to_owned());
+  }
+  let statements = sqlparser::parser::Parser::parse_sql(get_dialect(driver).as_ref(), text)
+    .map_err(|e| format!("cannot format: {e}"))?;
+  Ok(statements.iter().map(|s| format!("{s:#};")).collect::<Vec<_>>().join("\n\n"))
 }
 
 impl Default for Editor<'_> {
@@ -128,8 +148,7 @@ impl Editor<'_> {
   }
 
   pub fn with_completion_channels(client: CompletionClient) -> Self {
-    let mut textarea = TextArea::default();
-    textarea.set_search_pattern(keyword_regex()).unwrap();
+    let textarea = new_textarea(Vec::new());
     Editor {
       command_tx: None,
       config: Config::default(),
@@ -146,7 +165,64 @@ impl Editor<'_> {
       completion_response_rx: client.response_rx,
       suppress_next_completion_request: false,
       pending_request_snapshot: None,
+      tabs: vec![TextArea::default()],
+      tab: 0,
     }
+  }
+
+  fn switch_tab(&mut self, to: usize) {
+    self.completion.dismiss();
+    self.cancel_completion();
+    std::mem::swap(&mut self.textarea, &mut self.tabs[self.tab]);
+    self.tab = to;
+    std::mem::swap(&mut self.textarea, &mut self.tabs[self.tab]);
+  }
+
+  /// Tab keys, in every vim mode: alt-t new, alt-w close, alt-n/alt-p next/previous,
+  /// alt-shift-f format.
+  fn tab_key(&mut self, input: &Input, app_state: &AppState) -> bool {
+    if !input.alt || input.ctrl {
+      return false;
+    }
+    match input.key {
+      Key::Char('t') => {
+        self.tabs.push(new_textarea(Vec::new()));
+        self.switch_tab(self.tabs.len() - 1);
+      },
+      Key::Char('w') if self.tabs.len() > 1 => {
+        let closed = self.tab;
+        self.switch_tab(if closed + 1 < self.tabs.len() { closed + 1 } else { closed - 1 });
+        self.tabs.remove(closed);
+        if self.tab > closed {
+          self.tab -= 1;
+        }
+      },
+      Key::Char('w') => self.textarea = new_textarea(Vec::new()),
+      Key::Char(c @ ('n' | 'p')) => {
+        let count = self.tabs.len();
+        self.switch_tab(if c == 'n' {
+          (self.tab + 1) % count
+        } else {
+          (self.tab + count - 1) % count
+        });
+      },
+      Key::Char('F') => match format_sql(&self.textarea.lines().join("\n"), app_state.driver) {
+        Ok(formatted) => {
+          // keeps the old text in the undo history
+          self.textarea.select_all();
+          self.textarea.cut();
+          self.textarea.insert_str(&formatted);
+          self.textarea.move_cursor(CursorMove::Top);
+          self.completion.dismiss();
+          self.cancel_completion();
+          self.suppress_next_completion_request = true;
+          self.search_message = None;
+        },
+        Err(e) => self.search_message = Some(e),
+      },
+      _ => return false,
+    }
+    true
   }
 
   pub fn apply_completion_response(&mut self, response: CompletionResponse) {
@@ -347,7 +423,7 @@ impl Editor<'_> {
               self.last_search = self.textarea.search_pattern().cloned();
               self.repeat_search(false);
             } else {
-              self.search_message = Some("Search term is too long");
+              self.search_message = Some("Search term is too long".into());
             }
           }
         },
@@ -416,7 +492,7 @@ impl Editor<'_> {
       self.move_to_search_match(row, col);
       self.search_message = None;
     } else {
-      self.search_message = Some("No match found");
+      self.search_message = Some("No match found".into());
     }
   }
 
@@ -444,6 +520,9 @@ impl Editor<'_> {
       return Ok(());
     }
     if self.handle_autopair_input(&input) {
+      return Ok(());
+    }
+    if self.tab_key(&input, app_state) {
       return Ok(());
     }
     let previous_mode = self.vim_state.mode;
@@ -534,6 +613,15 @@ impl Component for Editor<'_> {
       KeyHint::new(KeyCode::Char('N'), "previous match"),
       KeyHint::new(KeyCode::Char('i'), "insert mode"),
       KeyHint::new(KeyCode::Char('v'), "visual mode"),
+      KeyHint::with_modifiers(KeyCode::Char('t'), KeyModifiers::ALT, "new query tab"),
+      KeyHint::with_modifiers(KeyCode::Char('w'), KeyModifiers::ALT, "close query tab"),
+      KeyHint::with_modifiers(KeyCode::Char('n'), KeyModifiers::ALT, "next query tab"),
+      KeyHint::with_modifiers(KeyCode::Char('p'), KeyModifiers::ALT, "previous query tab"),
+      KeyHint::with_modifiers(
+        KeyCode::Char('F'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+        "format sql",
+      ),
     ]
   }
 
@@ -661,8 +749,7 @@ impl Component for Editor<'_> {
         self.search_draft = None;
         self.last_search = None;
         self.search_message = None;
-        self.textarea = TextArea::from(lines);
-        self.textarea.set_search_pattern(keyword_regex()).unwrap();
+        self.textarea = new_textarea(lines);
       },
       Action::CopyData(data) => {
         self.textarea.set_yank_text(data);
@@ -702,6 +789,15 @@ impl Component for Editor<'_> {
       .block()
       .border_style(if focused { Style::new().green() } else { Style::new().dim() })
       .title(Focus::Editor.panel_title("query"))
+      .title(Line::from(if self.tabs.len() > 1 {
+        let names = (0..self.tabs.len()).map(|i| {
+          let name = format!(" {} ", i + 1);
+          if i == self.tab { Span::styled(name, Style::new().reversed()) } else { Span::raw(name) }
+        });
+        std::iter::once(Span::raw(" tabs:")).chain(names).collect::<Vec<_>>()
+      } else {
+        Vec::new()
+      }))
       .title(Line::from(duration_string).right_aligned());
     let mut inner = block.inner(area);
     f.render_widget(block, area);
@@ -718,7 +814,7 @@ impl Component for Editor<'_> {
         }
         Some(Line::styled(format!("/ {}", &draft[start..]), Style::default().fg(Color::Yellow)))
       } else {
-        self.search_message.filter(|_| focused).map(Line::from)
+        self.search_message.clone().filter(|_| focused).map(Line::from)
       };
       if let Some(status) = status {
         inner.height -= 1;
@@ -763,6 +859,18 @@ impl Component for Editor<'_> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn formats_statements_but_not_commented_ones() {
+    let formatted = super::format_sql(
+      "select a, b from t where a = 1; delete from t",
+      crate::cli::Driver::Postgres,
+    )
+    .unwrap();
+    assert!(formatted.contains("\nFROM\n") || formatted.contains("\nFROM "), "{formatted}");
+    assert!(formatted.ends_with("DELETE FROM\n  t;"), "{formatted}");
+    assert!(super::format_sql("select 1 -- note", crate::cli::Driver::Postgres).is_err());
+  }
+
   use super::*;
   use crate::completion::{CompletionKind, CompletionSource, CursorPosition, TextRange};
   use crate::{components::app_state_with_focus, tui::Event};
