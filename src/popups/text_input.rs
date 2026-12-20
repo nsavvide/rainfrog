@@ -9,6 +9,7 @@ use crate::app::AppState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPurpose {
   BrowseFilter,
+  EditCell,
 }
 
 /// A one-line prompt, like lazygit's commit-message and filter prompts.

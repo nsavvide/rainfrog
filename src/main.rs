@@ -10,6 +10,7 @@ pub mod completion;
 pub mod components;
 pub mod config;
 pub mod database;
+pub mod edits;
 pub mod external_editor;
 pub mod focus;
 pub mod history;

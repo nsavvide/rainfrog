@@ -369,6 +369,25 @@ impl Database for OracleDriver {
     Ok(task::spawn_blocking(move || query_with_pool(&pool, &query)))
   }
 
+  fn start_background_batch(&self, statements: Vec<String>) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(task::spawn_blocking(move || {
+      let conn = pool.get()?;
+      let result = statements.iter().try_for_each(|statement| {
+        let affected = execute_with_conn(&conn, statement)?.rows_affected.unwrap_or(0);
+        super::check_one_row(statement, affected)
+      });
+      match result {
+        Ok(()) => conn.commit()?,
+        Err(e) => {
+          conn.rollback()?;
+          return Err(e);
+        },
+      }
+      Ok(super::batch_result(statements.len() as u64))
+    }))
+  }
+
   fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
     let (schema, name) = (super::lit(schema), super::lit(name));
     match detail {

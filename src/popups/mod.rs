@@ -11,7 +11,9 @@ pub mod confirm_tx;
 pub mod confirm_yank;
 pub mod exporting;
 pub mod keymap;
+pub mod message;
 pub mod name_favorite;
+pub mod review_sql;
 pub mod text_input;
 
 // since popups are meant to overlay the entire app and capture
@@ -31,6 +33,7 @@ pub enum PopUpPayload {
   NamedFavorite(String, Vec<String>),
   RunKeymap(keymap::KeymapRun),
   TextInput(text_input::InputPurpose, String),
+  ApplyEdits(Vec<String>),
 }
 
 pub trait PopUp {

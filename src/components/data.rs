@@ -20,6 +20,7 @@ use crate::{
   components::Component,
   config::Config,
   database::{Rows, header_to_vec, statement_type_string},
+  edits::{CellView, PendingEdits},
   focus::Focus,
   utils::get_export_dir,
 };
@@ -73,6 +74,9 @@ pub struct Data<'a> {
   search_matches: Vec<(usize, usize)>,
   search_index: Option<usize>,
   column_before_loading: Option<(Vec<String>, usize)>,
+  edits: PendingEdits,
+  // a one-off message in the title, cleared by the next key
+  notice: Option<String>,
 }
 
 fn error_text(error: &eyre::Report) -> String {
@@ -96,6 +100,8 @@ impl Data<'_> {
       search_matches: Vec::new(),
       search_index: None,
       column_before_loading: None,
+      edits: PendingEdits::default(),
+      notice: None,
     }
   }
 
@@ -110,6 +116,11 @@ impl Data<'_> {
     let (x, y) = self.scrollable.get_cell_offsets();
     let column = rows.headers.get(x).map(|h| h.name.clone());
     let value = rows.rows.get(y).and_then(|r| r.get(x));
+    if !self.edits.is_empty()
+      && matches!(input.key, Key::Char('s' | '=' | '!' | 'f' | 'X' | ']' | '[' | '<' | '>'))
+    {
+      return Some(Action::Error("commit (c) or discard (U) your changes first".to_owned()));
+    }
     match input.key {
       Key::Char('s') => column.map(Action::BrowseSort),
       Key::Char(c @ ('=' | '!')) => Some(Action::BrowseAddFilter(crate::browse::equals_clause(
@@ -186,17 +197,32 @@ impl Data<'_> {
     )
     .height(header_height)
     .bottom_margin(row_bottom_margin);
-    let value_rows = rows.rows.iter().map(|r| {
+    let row_count = rows.rows.len();
+    let column_count = rows.headers.len();
+    let edits = &self.edits;
+    let empty_row = vec![String::new(); column_count];
+    let value_rows = (0..row_count + edits.inserts.len()).map(|row_index| {
+      let r = rows.rows.get(row_index).unwrap_or(&empty_row);
       Row::new(
         r.iter()
           .enumerate()
           .map(|(index, value)| {
             let col_width = column_widths.get(index).copied().unwrap_or(MAX_COLUMN_WIDTH) as usize;
-            let cell = Cell::from(Self::clamp_render_text(value, col_width));
-            if Self::cell_matches(value, search) {
-              cell.style(Style::default().fg(Color::Black).bg(Color::Yellow))
-            } else {
-              cell
+            let text = |value: &str| Cell::from(Self::clamp_render_text(value, col_width));
+            match edits.cell(row_index, index, row_count) {
+              CellView::Unchanged if Self::cell_matches(value, search) => {
+                text(value).style(Style::default().fg(Color::Black).bg(Color::Yellow))
+              },
+              CellView::Unchanged => text(value),
+              CellView::Changed(new) => text(new.as_deref().unwrap_or("NULL"))
+                .style(Style::default().fg(Color::Black).bg(Color::LightYellow)),
+              CellView::Deleted => text(value)
+                .style(Style::default().fg(Color::Red).add_modifier(Modifier::CROSSED_OUT)),
+              CellView::Inserted(Some(new)) => text(new.as_deref().unwrap_or("NULL"))
+                .style(Style::default().fg(Color::Black).bg(Color::LightGreen)),
+              CellView::Inserted(None) => {
+                text("DEFAULT").style(Style::default().fg(Color::Green).dim())
+              },
             }
           })
           .collect::<Vec<Cell>>(),
@@ -208,7 +234,89 @@ impl Data<'_> {
       .style(Style::default())
       .column_spacing(COLUMN_SPACING)
       .row_highlight_style(Style::default().fg(Color::LightBlue).reversed().bold());
-    self.scrollable.set_table(buf_table, column_widths, rows.rows.len(), data_row_offset);
+    self.scrollable.set_table(
+      buf_table,
+      column_widths,
+      rows.rows.len() + self.edits.inserts.len(),
+      data_row_offset,
+    );
+  }
+
+  /// Redraws the grid after the staged edits changed.
+  fn refresh_edits(&mut self) {
+    if let DataState::HasResults(rows) = std::mem::take(&mut self.data_state) {
+      self.rebuild_table(&rows);
+      self.data_state = DataState::HasResults(rows);
+    }
+  }
+
+  /// Staging keys: changes collect in the grid until `c` shows and runs their SQL.
+  fn edit_key(&mut self, input: &Input, app_state: &AppState) -> Result<bool> {
+    if input.ctrl
+      || input.alt
+      || !matches!(input.key, Key::Char('i' | 'x' | 'd' | 'o' | 'u' | 'U' | 'c'))
+    {
+      return Ok(false);
+    }
+    let DataState::HasResults(rows) = &self.data_state else {
+      return Ok(false);
+    };
+    let Some(browse) = app_state.browse.as_ref().filter(|b| b.table_name().is_some()) else {
+      self.notice = Some("only tables opened from the schema panel can be edited".to_owned());
+      return Ok(true);
+    };
+    let Some(keys) = &browse.keys else {
+      self.notice = Some("still loading the table's keys".to_owned());
+      return Ok(true);
+    };
+    let (x, y) = self.scrollable.get_cell_offsets();
+    let row_count = rows.rows.len();
+    let existing_row = y < row_count;
+    let needs_key = existing_row && matches!(input.key, Key::Char('i' | 'x' | 'd'));
+    if needs_key && keys.primary.is_empty() {
+      self.notice =
+        Some("no primary key: existing rows are read-only, o still adds rows".to_owned());
+      return Ok(true);
+    }
+    let tx = self.command_tx.clone().unwrap();
+    match input.key {
+      Key::Char('i') => {
+        let column = rows.headers.get(x).map(|h| h.name.clone()).unwrap_or_default();
+        let current = match self.edits.cell(y, x, row_count) {
+          CellView::Changed(v) | CellView::Inserted(Some(v)) => v,
+          CellView::Inserted(None) => None,
+          _ => rows.rows.get(y).and_then(|r| r.get(x)).filter(|v| *v != "NULL").cloned(),
+        };
+        tx.send(Action::RequestCellEdit(column, current.unwrap_or_default()))?;
+        return Ok(true);
+      },
+      Key::Char('x') => self.edits.set(y, x, None, row_count),
+      Key::Char('d') => self.edits.toggle_delete(y, row_count),
+      Key::Char('o') => {
+        let row = self.edits.add_row(row_count);
+        self.refresh_edits();
+        self.scrollable.select_cell(x, row);
+        return Ok(true);
+      },
+      Key::Char('u') => self.edits.undo_cell(y, x, row_count),
+      Key::Char('U') => self.edits = PendingEdits::default(),
+      Key::Char('c') => {
+        if self.edits.is_empty() {
+          self.notice = Some("nothing to commit".to_owned());
+          return Ok(true);
+        }
+        let headers = header_to_vec(&rows.headers);
+        let table = browse.table_ref().unwrap_or_default();
+        match self.edits.statements(app_state.driver, &table, &headers, &keys.primary, &rows.rows) {
+          Ok(statements) => tx.send(Action::RequestApplyEdits(statements))?,
+          Err(e) => self.notice = Some(e),
+        }
+        return Ok(true);
+      },
+      _ => return Ok(false),
+    }
+    self.refresh_edits();
+    Ok(true)
   }
 
   fn commit_search(&mut self) {
@@ -479,6 +587,8 @@ impl<'a> SettableDataTable<'a> for Data<'a> {
       },
       _ => None,
     };
+    self.edits = PendingEdits::default();
+    self.notice = None;
     self.explain_width = 0;
     self.explain_height = 0;
     self.explain_max_x_offset = 0;
@@ -549,6 +659,13 @@ impl Component for Data<'_> {
       hint('/', "search"),
       hint('!', "exclude cell value"),
       hint('X', "clear filter and sort"),
+      hint('i', "edit cell"),
+      hint('o', "add row"),
+      hint('d', "delete row (toggle)"),
+      hint('x', "set cell to NULL"),
+      hint('u', "undo staged cell / row"),
+      hint('U', "discard all staged changes"),
+      hint('c', "review and commit changes"),
       hint('>', "follow foreign key / referencing rows"),
       hint('<', "back"),
       hint(']', "next page"),
@@ -628,8 +745,15 @@ impl Component for Data<'_> {
       }
       return Ok(None);
     }
+    self.notice = None;
     if let Some(action) = self.browse_action(&input, app_state) {
-      self.command_tx.clone().unwrap().send(action)?;
+      match action {
+        Action::Error(message) => self.notice = Some(message),
+        action => self.command_tx.clone().unwrap().send(action)?,
+      }
+      return Ok(None);
+    }
+    if self.edit_key(&input, app_state)? {
       return Ok(None);
     }
     match input {
@@ -730,7 +854,9 @@ impl Component for Data<'_> {
             self.scrollable.transition_selection_mode(Some(SelectionMode::Copied));
           } else {
             let (x, y) = self.scrollable.get_cell_offsets();
-            let row = &rows[y];
+            let Some(row) = rows.get(y) else {
+              return Ok(None);
+            };
             match self.scrollable.get_selection_mode() {
               Some(SelectionMode::Row) => {
                 let row_string = row.join(", ");
@@ -771,6 +897,22 @@ impl Component for Data<'_> {
   fn update(&mut self, action: Action, app_state: &AppState) -> Result<Option<Action>> {
     if app_state.focus != Focus::Data {
       self.search_draft = None;
+    }
+    match &action {
+      Action::StageCellEdit(value) => {
+        if let DataState::HasResults(rows) = &self.data_state {
+          let (x, y) = self.scrollable.get_cell_offsets();
+          self.edits.set(y, x, Some(value.clone()), rows.rows.len());
+          self.refresh_edits();
+        }
+        return Ok(None);
+      },
+      Action::EditsApplied => {
+        self.edits = PendingEdits::default();
+        self.refresh_edits();
+        return Ok(None);
+      },
+      _ => {},
     }
     if let Action::Query(query, confirmed, bypass) = action {
       self.scrollable.reset_scroll();
@@ -822,7 +964,8 @@ impl Component for Data<'_> {
 
     if let DataState::HasResults(Rows { rows, headers, .. }) = &self.data_state {
       let (x, y) = self.scrollable.get_cell_offsets();
-      let row = &rows[y];
+      let empty_row = Vec::new();
+      let row = rows.get(y).unwrap_or(&empty_row);
       let title_string = match self.scrollable.get_selection_mode() {
         Some(SelectionMode::Row) => {
           format!(" {focus_hint}󰆼 results (row {} of {})", y.saturating_add(1), rows.len())
@@ -859,6 +1002,14 @@ impl Component for Data<'_> {
         .into_iter()
         .chain(key_hint)
         .filter(|d| !d.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+      let staged = (!self.edits.is_empty())
+        .then(|| format!("staged: {} (c: review & commit, U: discard)", self.edits.summary()));
+      let browse = [Some(browse), staged, self.notice.clone()]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
       let browse = if browse.is_empty() { browse } else { format!(" · {browse} ") };

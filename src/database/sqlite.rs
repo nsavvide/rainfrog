@@ -276,6 +276,11 @@ impl Database for SqliteDriver {
     Ok(tokio::spawn(async move { query_with_pool(pool, query).await }))
   }
 
+  fn start_background_batch(&self, statements: Vec<String>) -> Result<JoinHandle<Result<Rows>>> {
+    let pool = self.pool.clone().unwrap();
+    Ok(tokio::spawn(execute_batch(pool, statements)))
+  }
+
   fn object_detail_query(&self, _schema: &str, name: &str, detail: ObjectDetail) -> String {
     let name = super::lit(name);
     match detail {
@@ -372,6 +377,16 @@ impl SqliteDriver {
       },
     }
   }
+}
+
+async fn execute_batch(pool: Arc<sqlx::Pool<Sqlite>>, statements: Vec<String>) -> Result<Rows> {
+  let mut tx = pool.begin().await?;
+  for statement in &statements {
+    let affected = sqlx::query(statement).execute(&mut *tx).await?.rows_affected();
+    super::check_one_row(statement, affected)?;
+  }
+  tx.commit().await?;
+  Ok(super::batch_result(statements.len() as u64))
 }
 
 async fn query_with_pool(pool: Arc<sqlx::Pool<Sqlite>>, query: String) -> Result<Rows> {

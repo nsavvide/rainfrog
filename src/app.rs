@@ -42,7 +42,9 @@ use crate::{
     confirm_yank::ConfirmYank,
     exporting::Exporting,
     keymap::{Keymap, KeymapEntry, KeymapRun},
+    message::Message,
     name_favorite::NameFavorite,
+    review_sql::ReviewSql,
     text_input::{InputPurpose, TextInput},
   },
   tui,
@@ -93,6 +95,7 @@ impl ScreenMode {
 enum BackgroundJob {
   MenuDetail(MenuTarget, ObjectDetail),
   BrowseKeys(String, String),
+  ApplyEdits,
 }
 
 pub struct AppState {
@@ -139,6 +142,7 @@ pub struct App {
   background_jobs: Vec<(BackgroundJob, tokio::task::JoinHandle<Result<Rows>>)>,
   // browses left by following a foreign key, newest last
   browse_back: Vec<Browse>,
+  edits_applied: bool,
 }
 
 fn footer_action_hints(keybindings: &KeyBindings, focus: Focus, action: &Action) -> Vec<String> {
@@ -291,6 +295,7 @@ impl App {
       data_fullscreen_restore: None,
       background_jobs: Vec::new(),
       browse_back: Vec::new(),
+      edits_applied: false,
     })
   }
 
@@ -435,6 +440,13 @@ impl App {
             browse.keys = Some(rows.map(|r| TableKeys::from_rows(&r)).unwrap_or_default());
           }
         },
+        BackgroundJob::ApplyEdits => match rows {
+          Ok(_) => {
+            // the components drop their staged edits, then the browse shows the saved rows
+            self.edits_applied = true;
+          },
+          Err(e) => self.set_popup(Box::new(Message::new("changes not saved", format!("{e:#}")))),
+        },
       }
     }
   }
@@ -570,6 +582,12 @@ impl App {
         }
       }
       self.poll_background_jobs().await;
+      if std::mem::take(&mut self.edits_applied) {
+        action_tx.send(Action::EditsApplied)?;
+        if let Some(browse) = &self.state.browse {
+          action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
+        }
+      }
       if self.popup.is_some() {
         self.set_focus(Focus::PopUp);
       }
@@ -662,6 +680,19 @@ impl App {
                   if let Some(browse) = &mut self.state.browse {
                     browse.set_filter(Some(filter));
                     action_tx.send(Action::Query(vec![browse.sql.clone()], false, false))?;
+                  }
+                },
+                Some(PopUpPayload::TextInput(InputPurpose::EditCell, value)) => {
+                  self.last_focused_component();
+                  action_tx.send(Action::StageCellEdit(value))?;
+                },
+                Some(PopUpPayload::ApplyEdits(statements)) => {
+                  self.last_focused_component();
+                  match database.start_background_batch(statements) {
+                    Ok(handle) => self.background_jobs.push((BackgroundJob::ApplyEdits, handle)),
+                    Err(e) => {
+                      self.set_popup(Box::new(Message::new("changes not saved", format!("{e:#}"))))
+                    },
                   }
                 },
                 Some(PopUpPayload::RunKeymap(run)) => {
@@ -934,6 +965,18 @@ impl App {
               })
               .collect();
             self.set_popup(Box::new(Keymap::new("rows referencing this one".into(), entries)));
+          },
+          Action::RequestCellEdit(column, value) => {
+            self.set_popup(Box::new(TextInput::new(
+              InputPurpose::EditCell,
+              &format!("edit {column}"),
+              "enter: stage · esc: cancel · x in the grid sets NULL",
+              value.clone(),
+            )));
+          },
+          Action::RequestApplyEdits(statements) => {
+            let title = format!("save {} statement(s)?", statements.len());
+            self.set_popup(Box::new(ReviewSql::new(title, statements.clone())));
           },
           Action::BrowseBack if !self.state.query_task_running => {
             if let Some(previous) = self.browse_back.pop() {
@@ -1359,6 +1402,7 @@ mod tests {
       data_fullscreen_restore: None,
       background_jobs: Vec::new(),
       browse_back: Vec::new(),
+      edits_applied: false,
     }
   }
 

@@ -152,6 +152,25 @@ impl Database for DuckDbDriver {
     Ok(tokio::spawn(request.wait().in_current_span()))
   }
 
+  fn start_background_batch(&self, statements: Vec<String>) -> Result<JoinHandle<Result<Rows>>> {
+    let request = self.worker()?.submit(move |connection, _cancelled| {
+      connection.execute_batch("begin transaction")?;
+      let result = statements.iter().try_for_each(|statement| {
+        let affected = connection.execute(statement, [])? as u64;
+        super::check_one_row(statement, affected)
+      });
+      match result {
+        Ok(()) => connection.execute_batch("commit")?,
+        Err(e) => {
+          connection.execute_batch("rollback")?;
+          return Err(e);
+        },
+      }
+      Ok(super::batch_result(statements.len() as u64))
+    })?;
+    Ok(tokio::spawn(request.wait().in_current_span()))
+  }
+
   fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String {
     let (schema, name) = (super::lit(schema), super::lit(name));
     match detail {

@@ -159,6 +159,11 @@ pub trait Database {
   /// Runs a read-only query on its own connection, leaving the results pane alone.
   fn start_background_query(&self, query: String) -> Result<JoinHandle<Result<Rows>>>;
 
+  /// Runs `statements` in one transaction on its own connection. Each must change exactly one
+  /// row, or the whole batch rolls back: edits from the grid address rows by primary key, and
+  /// anything else means the row moved under them.
+  fn start_background_batch(&self, statements: Vec<String>) -> Result<JoinHandle<Result<Rows>>>;
+
   /// Returns a query listing one kind of child of a table or view as `(name, detail)` rows.
   fn object_detail_query(&self, schema: &str, name: &str, detail: ObjectDetail) -> String;
 
@@ -192,6 +197,20 @@ pub trait Database {
   fn preview_function_definition_query(&self, _schema: &str, _function: &str) -> String {
     "select 'Function definition preview is not available for this driver' as message".to_owned()
   }
+}
+
+pub(crate) fn check_one_row(statement: &str, affected: u64) -> Result<()> {
+  if affected == 1 {
+    Ok(())
+  } else {
+    Err(color_eyre::eyre::eyre!(
+      "{statement}\nchanged {affected} rows instead of 1, so nothing was saved"
+    ))
+  }
+}
+
+pub(crate) fn batch_result(affected: u64) -> Rows {
+  Rows { headers: Vec::new(), rows: Vec::new(), rows_affected: Some(affected) }
 }
 
 /// Escapes a value for use inside a single-quoted SQL string literal.
